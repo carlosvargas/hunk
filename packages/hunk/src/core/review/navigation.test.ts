@@ -61,6 +61,7 @@ describe("review selection movement", () => {
       hunk: "clamp",
       file: "clamp",
       note: "clamp",
+      guide: "clamp",
       "annotated-hunk": "clamp",
       "annotated-file": "wrap",
     });

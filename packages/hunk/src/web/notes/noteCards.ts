@@ -29,8 +29,21 @@ import { renderStmlNoteBody } from "./stmlDom";
 /** What a card's buttons ask for. */
 export type WebNoteCardAction = "reply" | "edit" | "delete";
 
+/** What a guide step's buttons ask for: the step before or after this one. */
+export type WebNoteGuideAction = "guide-previous" | "guide-next";
+
+/** Everything a click on a card can ask for: an action, a guide step, or the card itself. */
+export type WebNoteClickAction = WebNoteCardAction | WebNoteGuideAction | "select";
+
 /** The shortcut each action's key has in the page keymap, where it has one. */
-export type WebNoteActionHints = Readonly<Partial<Record<WebNoteCardAction, string>>>;
+export type WebNoteActionHints = Readonly<
+  Partial<Record<WebNoteCardAction | WebNoteGuideAction, string>>
+>;
+
+const GUIDE_LABELS: Record<WebNoteGuideAction, string> = {
+  "guide-previous": "Previous step",
+  "guide-next": "Next step",
+};
 
 const ACTION_LABELS: Record<WebNoteCardAction, string> = {
   reply: "Reply",
@@ -105,6 +118,45 @@ function renderHeader(card: WebNoteCard, hints: WebNoteActionHints) {
   return header;
 }
 
+/** A guide button's name with its shortcut, as both its tooltip and its accessible name. */
+export function noteGuideLabel(action: WebNoteGuideAction, hints: WebNoteActionHints = {}) {
+  const hint = hints[action];
+  return hint ? `${GUIDE_LABELS[action]} (${hint})` : GUIDE_LABELS[action];
+}
+
+/**
+ * Build a guide step's row: `Step 2 of 7` between the buttons to the steps either side.
+ *
+ * The buttons are `data-note-action` buttons like a card's actions, so the file view's one
+ * delegated handler takes them; an end of the guide draws its button disabled, so the row
+ * keeps its shape from the first step to the last.
+ */
+function renderGuideRow(card: WebNoteCard, hints: WebNoteActionHints) {
+  const guide = card.guide!;
+  const row = document.createElement("div");
+  row.className = "note-guide";
+  const button = (action: WebNoteGuideAction, icon: IconName, target: string | undefined) => {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.className = "note-guide-step";
+    element.dataset.noteAction = action;
+    const label = noteGuideLabel(action, hints);
+    element.setAttribute("aria-label", label);
+    element.title = label;
+    element.disabled = target === undefined;
+    element.append(createIconElement(icon, 14));
+    return element;
+  };
+  const where = span("note-guide-label", `Step ${guide.step} of ${guide.total}`);
+  where.title = "The agent's guide, in the order it wrote it";
+  row.append(
+    button("guide-previous", "chevron-left", guide.previousId),
+    where,
+    button("guide-next", "chevron-right", guide.nextId),
+  );
+  return row;
+}
+
 /** Build one message's body: STML markup when it renders, else summary and rationale. */
 function renderBody(card: WebNoteCard) {
   const markup = card.note.markup ? renderStmlNoteBody(card.note.markup) : undefined;
@@ -151,6 +203,10 @@ export function renderNoteCard(card: WebNoteCard, hints: WebNoteActionHints = {}
 
   const main = document.createElement("div");
   main.className = "note-main";
+  if (card.guide) {
+    article.dataset.guideStep = String(card.guide.step);
+    main.append(renderGuideRow(card, hints));
+  }
   main.append(renderHeader(card, hints), renderBody(card));
 
   article.append(avatar, main);

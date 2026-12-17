@@ -20,7 +20,11 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { reviewDefaultHunkLineTarget } from "../../core/review/geometry";
-import { selectStoredReviewNoteById } from "../../core/review/selectors";
+import {
+  selectNavigableStoredReviewNotes,
+  selectReviewGuideStepsById,
+  selectStoredReviewNoteById,
+} from "../../core/review/selectors";
 import { reviewNoteOwnerHunkIndex } from "../../core/review/state";
 import type { ReviewSide } from "../../core/review/types";
 import {
@@ -33,7 +37,7 @@ import { REVIEW_SESSION_ENDED_MESSAGE } from "../session/failureMessages";
 import type { NoteComposer } from "../notes/composerStore";
 import { NoteComposerView } from "../notes/NoteComposerView";
 import { noteRemovalAction, saveNoteComposer } from "../notes/noteActions";
-import type { WebNoteActionHints, WebNoteCardAction } from "../notes/noteCards";
+import type { WebNoteActionHints, WebNoteClickAction } from "../notes/noteCards";
 import type { ReviewNoteInteraction } from "../notes/noteInteraction";
 import { reviewNotePlacement } from "../notes/noteProjection";
 import { reviewNoteLineTarget, reviewNoteRangeTarget } from "../notes/noteTargets";
@@ -182,6 +186,39 @@ export function useReviewInteraction(
     [review],
   );
 
+  /**
+   * A guide step's ‹ or ›: the step before or after the card's own, wherever the active note
+   * is, selected and scrolled to the way `(` and `)` do it. A step the filter hides is passed
+   * over, as the keys pass over it.
+   */
+  const stepGuide = useCallback(
+    (noteId: string, direction: -1 | 1) => {
+      const state = review.store.getSnapshot();
+      const steps = selectReviewGuideStepsById(state);
+      const navigable = new Map(
+        selectNavigableStoredReviewNotes(state).map((item) => [item.entry.note.id, item] as const),
+      );
+      let id: string | undefined = noteId;
+      const seen = new Set<string>();
+      while (id && !seen.has(id)) {
+        seen.add(id);
+        const step = steps.get(id);
+        id = direction < 0 ? step?.previousId : step?.nextId;
+        const target = id ? navigable.get(id) : undefined;
+        if (!target) continue;
+        review.apply({
+          type: "selection/select",
+          fileKey: target.fileKey,
+          hunkIndex: target.hunkIndex,
+          reveal: { anchor: "hunk", scrollToNote: true },
+          activeNoteId: target.entry.note.id,
+        });
+        return;
+      }
+    },
+    [review],
+  );
+
   const save = useCallback(
     async (composer: NoteComposer) => {
       await saveNoteComposer(
@@ -215,13 +252,17 @@ export function useReviewInteraction(
   const replyHint = keyHint?.("hunk.review.replyToActiveNote");
   const editHint = keyHint?.("hunk.review.editActiveNote");
   const deleteHint = keyHint?.("hunk.review.deleteActiveNote");
+  const previousStepHint = keyHint?.("hunk.review.previousGuideStep");
+  const nextStepHint = keyHint?.("hunk.review.nextGuideStep");
   const actionHints: WebNoteActionHints = useMemo(
     () => ({
       ...(replyHint ? { reply: replyHint } : {}),
       ...(editHint ? { edit: editHint } : {}),
       ...(deleteHint ? { delete: deleteHint } : {}),
+      ...(previousStepHint ? { "guide-previous": previousStepHint } : {}),
+      ...(nextStepHint ? { "guide-next": nextStepHint } : {}),
     }),
-    [replyHint, editHint, deleteHint],
+    [replyHint, editHint, deleteHint, previousStepHint, nextStepHint],
   );
 
   const interaction: ReviewNoteInteraction = useMemo(
@@ -229,13 +270,15 @@ export function useReviewInteraction(
       actionHints,
       renderComposer,
       onPickLines: openOnLines,
-      onNoteAction: (fileKey: string, action: WebNoteCardAction | "select", noteId: string) => {
+      onNoteAction: (fileKey: string, action: WebNoteClickAction, noteId: string) => {
         if (action === "select") selectNote(fileKey, noteId);
+        else if (action === "guide-previous") stepGuide(noteId, -1);
+        else if (action === "guide-next") stepGuide(noteId, 1);
         else if (action === "delete") void removeNote(noteId);
         else openOnNote(action, noteId);
       },
     }),
-    [actionHints, openOnLines, openOnNote, removeNote, renderComposer, selectNote],
+    [actionHints, openOnLines, openOnNote, removeNote, renderComposer, selectNote, stepGuide],
   );
 
   // A sent composer closes once the shared state shows what it wrote; a restored draft whose

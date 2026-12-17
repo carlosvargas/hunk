@@ -125,6 +125,12 @@ export interface ReviewSharedNote {
   /** `stale` stays visible at its last known anchor; orphaned notes are never listed. */
   resolution: "active" | "stale";
   origin: ReviewSharedNoteOrigin;
+  /**
+   * A stored note's place in the order notes entered the review (0 first). `notes` lists them
+   * by file, so this is how a client recovers arrival order: the agent's guide is numbered by
+   * it. Sidecar annotations, which never arrived during the review, omit it.
+   */
+  arrival?: number;
 }
 
 // -- Agent highlights and reveal --------------------------------------------------------
@@ -322,7 +328,19 @@ function isAnchor(value: unknown): value is ReviewRangeAnchor {
 /** Validate one shared note: the note model's fields, then the shared size bound. */
 function isSharedNote(value: unknown): value is ReviewSharedNote {
   const record = asRecord(value);
-  if (!record || !hasExactKeys(record, ["note", "resolution", "origin"])) return false;
+  const keys = [
+    "note",
+    "resolution",
+    "origin",
+    ...(record?.arrival !== undefined ? ["arrival"] : []),
+  ];
+  if (!record || !hasExactKeys(record, keys)) return false;
+  if (
+    record.arrival !== undefined &&
+    !(Number.isSafeInteger(record.arrival) && (record.arrival as number) >= 0)
+  ) {
+    return false;
+  }
   if (record.resolution !== "active" && record.resolution !== "stale") return false;
   if (record.origin !== "live" && record.origin !== "user" && record.origin !== "sidecar") {
     return false;

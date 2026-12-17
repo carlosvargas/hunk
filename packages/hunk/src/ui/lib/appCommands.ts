@@ -328,6 +328,12 @@ function builtinCommandHandlers(
     "hunk.review.nextAnnotatedFile": {
       run: (_key, count, entry) => runSelectionMove(options, entry, count),
     },
+    "hunk.review.previousGuideStep": {
+      run: (_key, count, entry) => runSelectionMove(options, entry, count),
+    },
+    "hunk.review.nextGuideStep": {
+      run: (_key, count, entry) => runSelectionMove(options, entry, count),
+    },
   };
 }
 

@@ -37,6 +37,7 @@ import {
   selectExpandedGapIdsByFileKey,
   selectNavigableStoredReviewNotes,
   selectNormalizedSelection,
+  selectReviewGuideStepsById,
   selectThreadedStoredReviewNotes,
   selectVisibleThreadedStoredReviewNotes,
 } from "../../core/review/selectors";
@@ -422,6 +423,10 @@ export function useTerminalReview({
     () => selectThreadedStoredReviewNotes(state),
     [state.liveNotes, state.userNotes],
   );
+  const guideStepById = useMemo(
+    () => selectReviewGuideStepsById(state),
+    [state.liveNotes, state.showAgentNotes, state.userNotes],
+  );
   const visibleThreadById = useMemo(
     () =>
       new Map(
@@ -437,16 +442,18 @@ export function useTerminalReview({
         (note, filePath, depth, hasReplies) => {
           const visibleThread = visibleThreadById.get(note.id);
           const renderDepth = visibleThread?.visibleDepth ?? depth;
+          const step = guideStepById.get(note.id);
           const threadGuide = {
             hasNextSibling: visibleThread?.hasNextVisibleSibling ?? false,
             ancestorHasNextSibling: visibleThread?.visibleAncestorHasNextSibling ?? [],
+            ...(step ? { guideStep: { step: step.step, total: step.total } } : {}),
           };
           return note.source === "user"
             ? storedNoteToUserNote(note, filePath, renderDepth, hasReplies, threadGuide)
             : storedNoteToLiveComment(note, filePath, renderDepth, hasReplies, threadGuide);
         },
       ),
-    [fileByKey, threadedStoredNotes, visibleThreadById],
+    [fileByKey, guideStepById, threadedStoredNotes, visibleThreadById],
   );
   const draftNote = useMemo(() => {
     const draft = state.draftNote;

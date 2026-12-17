@@ -3,7 +3,7 @@ import { TextareaRenderable } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
 import { testRender } from "@opentui/react/test-utils";
 import { act, useState } from "react";
-import { storedNoteToUserNote } from "../../lib/reviewNoteMapping";
+import { storedNoteToLiveComment, storedNoteToUserNote } from "../../lib/reviewNoteMapping";
 import { resolveTheme } from "../../themes";
 import {
   AgentInlineNote,
@@ -643,6 +643,50 @@ test("AgentInlineNote strips terminal control sequences from a remote browser no
     expect(frame).toContain("now");
     expect(frame).not.toContain("\u001b");
     expect(frame).not.toContain("\u0007");
+  } finally {
+    await act(async () => {
+      setup.renderer.destroy();
+    });
+  }
+});
+
+test("AgentInlineNote leads a guide step's title with its place in the guide", async () => {
+  const step = storedNoteToLiveComment(
+    {
+      id: "guide-2",
+      source: "agent",
+      fileKey: "file:a",
+      anchor: {
+        intersectingHunkIndices: [0],
+        ownerHunkIndex: 0,
+        preferred: { side: "new", line: 2 },
+      },
+      summary: "Second stop on the tour",
+      author: "opus",
+      editable: false,
+    },
+    "a.ts",
+    0,
+    false,
+    { hasNextSibling: false, ancestorHasNextSibling: [], guideStep: { step: 2, total: 7 } },
+  );
+  const setup = await testRender(
+    <AgentInlineNote
+      annotation={step}
+      anchorSide="new"
+      layout="unified"
+      theme={theme}
+      thread={{ noteId: "guide-2", depth: 0 }}
+      width={60}
+    />,
+    { width: 61, height: 6 },
+  );
+
+  try {
+    await act(async () => {
+      await setup.renderOnce();
+    });
+    expect(setup.captureCharFrame().split("\n")[0]).toContain("2/7 opus");
   } finally {
     await act(async () => {
       setup.renderer.destroy();

@@ -20,6 +20,9 @@ import {
   selectNotesByHunk,
   selectReviewFileByKey,
   selectReviewGapForSelection,
+  selectReviewGuideNotes,
+  selectReviewGuideRootId,
+  selectReviewGuideStepsById,
   selectReviewNavigationFiles,
   selectStoredReviewNotes,
   selectThreadedStoredReviewNotes,
@@ -474,5 +477,55 @@ describe("selectReviewGapForSelection", () => {
     ]);
 
     expect(selectReviewGapForSelection(state)).toBeUndefined();
+  });
+});
+
+describe("the agent's guide", () => {
+  // The guide is the story the agent told, so it is numbered by arrival, never by position.
+  const state = {
+    ...createTestReviewState(["alpha", "beta"], { showAgentNotes: true }),
+    liveNotes: [
+      createTestStoredNote({ id: "start-here", fileKey: "beta", line: 9 }),
+      createTestStoredNote({ id: "reply", fileKey: "beta", line: 9, parentId: "start-here" }),
+      createTestStoredNote({ id: "then-this", fileKey: "alpha", line: 1 }),
+      createTestStoredNote({ id: "finally", fileKey: "alpha", line: 5 }),
+    ],
+    userNotes: [createTestStoredNote({ id: "mine", fileKey: "alpha", line: 2, source: "user" })],
+  };
+
+  test("is the agent's root notes in the order they arrived", () => {
+    expect(selectReviewGuideNotes(state).map((entry) => entry.note.id)).toEqual([
+      "start-here",
+      "then-this",
+      "finally",
+    ]);
+  });
+
+  test("numbers each step and names its neighbours", () => {
+    const steps = selectReviewGuideStepsById(state);
+    expect([...steps.keys()]).toEqual(["start-here", "then-this", "finally"]);
+    expect(steps.get("start-here")).toEqual({ step: 1, total: 3, nextId: "then-this" });
+    expect(steps.get("then-this")).toEqual({
+      step: 2,
+      total: 3,
+      previousId: "start-here",
+      nextId: "finally",
+    });
+    expect(steps.get("finally")).toEqual({ step: 3, total: 3, previousId: "then-this" });
+    expect(steps.has("reply")).toBe(false);
+    expect(steps.has("mine")).toBe(false);
+  });
+
+  test("numbers nothing for a single note, and nothing while agent notes are hidden", () => {
+    expect(
+      selectReviewGuideStepsById({ ...state, liveNotes: state.liveNotes.slice(0, 2) }).size,
+    ).toBe(0);
+    expect(selectReviewGuideStepsById({ ...state, showAgentNotes: false }).size).toBe(0);
+  });
+
+  test("puts a reply in its thread's step", () => {
+    expect(selectReviewGuideRootId(state, "reply")).toBe("start-here");
+    expect(selectReviewGuideRootId(state, "then-this")).toBe("then-this");
+    expect(selectReviewGuideRootId(state, undefined)).toBeUndefined();
   });
 });

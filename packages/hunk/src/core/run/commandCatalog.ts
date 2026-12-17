@@ -628,6 +628,28 @@ const BUILTIN_COMMANDS = [
     publicToExtensions: true,
     closesMenu: true,
   },
+  {
+    id: "hunk.review.previousGuideStep",
+    title: "Previous guide step",
+    category: "review",
+    defaultKeys: ["("],
+    locus: "semantic",
+    verticalDirection: -1,
+    review: { kind: "selection/move", scope: "guide", direction: -1 },
+    publicToExtensions: true,
+    closesMenu: true,
+  },
+  {
+    id: "hunk.review.nextGuideStep",
+    title: "Next guide step",
+    category: "review",
+    defaultKeys: [")"],
+    locus: "semantic",
+    verticalDirection: 1,
+    review: { kind: "selection/move", scope: "guide", direction: 1 },
+    publicToExtensions: true,
+    closesMenu: true,
+  },
   // Host-only because the launch and the capability it carries stay where the review is
   // hosted. Unbound by default; reached from the terminal's File menu or `[keybindings]`.
   {

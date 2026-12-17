@@ -141,6 +141,7 @@ Review and shared commands:
 | `hunk.review.nextAnnotatedFile`                | Next annotated file                            | _(none)_                     |
 | `hunk.review.nextAnnotatedHunk`                | Next annotated hunk                            | `}`                          |
 | `hunk.review.nextFile`                         | Next file                                      | `.`                          |
+| `hunk.review.nextGuideStep`                    | Next guide step                                | `)`                          |
 | `hunk.review.nextHunk`                         | Next hunk                                      | `]`                          |
 | `hunk.review.nextNote`                         | Next review note                               | _(none)_                     |
 | `hunk.review.pageDown`                         | Scroll down one page                           | `pagedown`, `space`, `f`     |
@@ -148,6 +149,7 @@ Review and shared commands:
 | `hunk.review.previousAnnotatedFile`            | Previous annotated file                        | _(none)_                     |
 | `hunk.review.previousAnnotatedHunk`            | Previous annotated hunk                        | `{`                          |
 | `hunk.review.previousFile`                     | Previous file                                  | `,`                          |
+| `hunk.review.previousGuideStep`                | Previous guide step                            | `(`                          |
 | `hunk.review.previousHunk`                     | Previous hunk                                  | `[`                          |
 | `hunk.review.previousNote`                     | Previous review note                           | _(none)_                     |
 | `hunk.review.replyToActiveNote`                | Reply to active review note                    | `R`                          |

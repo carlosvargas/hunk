@@ -9,15 +9,15 @@
 import type { ReactNode } from "react";
 import type { ReviewSide } from "../../core/review/types";
 import type { NoteComposer } from "./composerStore";
-import type { WebNoteActionHints, WebNoteCardAction } from "./noteCards";
+import type { WebNoteActionHints, WebNoteClickAction } from "./noteCards";
 
 export interface ReviewNoteInteraction {
   /** Draw one composer. */
   renderComposer: (composer: NoteComposer) => ReactNode;
   /** The reader picked one line, or a range on one side, of a file. */
   onPickLines: (fileKey: string, side: ReviewSide, start: number, end: number) => void;
-  /** A card's button, or a click on the card itself (`select`). */
-  onNoteAction: (fileKey: string, action: WebNoteCardAction | "select", noteId: string) => void;
-  /** The shortcuts of the keys that act on the active note (`E`, `R`, `D`), where bound. */
+  /** A card's button (an action, or a guide step's previous / next), or the card (`select`). */
+  onNoteAction: (fileKey: string, action: WebNoteClickAction, noteId: string) => void;
+  /** The shortcuts of the keys that act on the active note (`E`, `R`, `D`) and step the guide. */
   actionHints?: WebNoteActionHints;
 }

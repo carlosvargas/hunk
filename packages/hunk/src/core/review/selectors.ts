@@ -540,6 +540,61 @@ export function selectNavigableStoredReviewNotes(
     .map(({ threadedOrder: _threadedOrder, ...item }) => item);
 }
 
+/**
+ * The guide: the agent's top-level notes, in the order the agent wrote them.
+ *
+ * An agent that walks a reviewer through a change posts its notes as a story — what to read
+ * first, then what builds on it — and that order is rarely file order. Each visible root note
+ * that is not the reviewer's own is one step, numbered by arrival: stored notes keep the order
+ * they entered the review, and a batch keeps its items' order. Replies belong to their
+ * thread's step, and the reviewer's notes are never steps.
+ */
+export function selectReviewGuideNotes(
+  state: Pick<ReviewState, "liveNotes" | "userNotes" | "showAgentNotes">,
+): ReviewStoredNote[] {
+  return selectVisibleThreadedStoredReviewNotes(state)
+    .filter((item) => !item.entry.note.parentId && item.entry.note.source !== "user")
+    .map((item) => item.entry);
+}
+
+/** Where one step sits in the guide, as a card's "Step 2 of 7" says it. */
+export interface ReviewGuideStep {
+  step: number;
+  total: number;
+  previousId?: string;
+  nextId?: string;
+}
+
+/**
+ * Each guide step's place, by note id. A guide of one note is no tour, so it numbers nothing.
+ */
+export function selectReviewGuideStepsById(
+  state: Pick<ReviewState, "liveNotes" | "userNotes" | "showAgentNotes">,
+): ReadonlyMap<string, ReviewGuideStep> {
+  const notes = selectReviewGuideNotes(state);
+  const steps = new Map<string, ReviewGuideStep>();
+  if (notes.length < 2) return steps;
+  notes.forEach((entry, index) => {
+    steps.set(entry.note.id, {
+      step: index + 1,
+      total: notes.length,
+      ...(index > 0 ? { previousId: notes[index - 1]!.note.id } : {}),
+      ...(index < notes.length - 1 ? { nextId: notes[index + 1]!.note.id } : {}),
+    });
+  });
+  return steps;
+}
+
+/** The guide step a note belongs to: its thread's root, when that root is a step. */
+export function selectReviewGuideRootId(
+  state: Pick<ReviewState, "liveNotes" | "userNotes">,
+  noteId: string | undefined,
+): string | undefined {
+  if (!noteId) return undefined;
+  return selectThreadedStoredReviewNotes(state).find((item) => item.entry.note.id === noteId)
+    ?.rootId;
+}
+
 /** Resolve the explicitly selected stored note keyboard actions target. */
 export function selectActiveStoredReviewNote(state: ActiveNoteState): ReviewStoredNote | undefined {
   if (!state.activeNoteId) {

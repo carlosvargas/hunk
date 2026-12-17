@@ -40,6 +40,8 @@ import {
   selectNavigableStoredReviewNotes,
   selectNormalizedSelection,
   selectReviewFileByKey,
+  selectReviewGuideNotes,
+  selectReviewGuideRootId,
   selectReviewNavigationFiles,
   selectStoredReviewNoteById,
   selectStoredReviewNotes,
@@ -443,18 +445,31 @@ function planSelectionMove(
 
   const hidden = facts.hiddenFileKeys;
   const shown = (fileKey: string) => !hidden?.has(fileKey);
+  const notes = selectNavigableStoredReviewNotes(state)
+    .filter((item) => shown(item.fileKey))
+    .map((item) => ({
+      fileKey: item.fileKey,
+      hunkIndex: item.hunkIndex,
+      noteId: item.entry.note.id,
+    }));
+  const activeNoteId = selectActiveStoredReviewNote(state)?.note.id;
+  const guide =
+    intent.scope === "guide"
+      ? (() => {
+          const byId = new Map(notes.map((note) => [note.noteId, note] as const));
+          return selectReviewGuideNotes(state).flatMap((entry) => {
+            const cursor = byId.get(entry.note.id);
+            return cursor ? [cursor] : [];
+          });
+        })()
+      : undefined;
   const target = planReviewSelectionMove(
     {
       files: selectReviewNavigationFiles(state).filter((file) => shown(file.fileKey)),
       annotations: facts.annotations ?? EMPTY_REVIEW_ANNOTATION_INDEX,
-      notes: selectNavigableStoredReviewNotes(state)
-        .filter((item) => shown(item.fileKey))
-        .map((item) => ({
-          fileKey: item.fileKey,
-          hunkIndex: item.hunkIndex,
-          noteId: item.entry.note.id,
-        })),
-      activeNoteId: selectActiveStoredReviewNote(state)?.note.id,
+      notes,
+      activeNoteId,
+      ...(guide ? { guide, activeGuideNoteId: selectReviewGuideRootId(state, activeNoteId) } : {}),
     },
     selectNormalizedSelection(state),
     { scope: intent.scope, delta: intent.delta },

@@ -16,6 +16,7 @@ import {
   type VisibleAgentNote,
 } from "../../lib/agentAnnotations";
 import { fileLabel } from "../../lib/files";
+import { storedReviewNoteMetadata } from "../../lib/reviewNoteMapping";
 import { wrapText } from "../../lib/text";
 
 import { sanitizeTerminalLine } from "../../../lib/terminalText";
@@ -109,13 +110,18 @@ function fitTrailingText(text: string, width: number, overflowMarker = "...") {
   return `${marker}${sliceTextByWidth(text, measuredWidth - tailWidth, tailWidth).text}`;
 }
 
-/** Build the compact author-and-age title used by semantic thread cards, sanitized for a cell. */
+/**
+ * Build the compact author-and-age title used by semantic thread cards, sanitized for a cell.
+ * A guide step leads with its place in the agent's guide (`2/7`), as the browser's card does.
+ */
 function threadedInlineNoteTitle(annotation: AgentAnnotation) {
-  return reviewNoteThreadTitle({
+  const title = reviewNoteThreadTitle({
     source: annotation.source === "user" ? "user" : "agent",
     author: sanitizeTerminalLine(annotation.author?.trim() ?? ""),
     ...(annotation.createdAt !== undefined ? { createdAt: annotation.createdAt } : {}),
   });
+  const guide = storedReviewNoteMetadata(annotation)?.guideStep;
+  return guide ? `${guide.step}/${guide.total} ${title}` : title;
 }
 
 function agentInlineNoteBodyLines(

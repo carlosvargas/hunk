@@ -25,7 +25,13 @@
  */
 import type { ReviewRevealRequest, ReviewSemanticSelection } from "./state";
 
-export type ReviewSelectionScope = "hunk" | "file" | "note" | "annotated-hunk" | "annotated-file";
+export type ReviewSelectionScope =
+  | "hunk"
+  | "file"
+  | "note"
+  | "guide"
+  | "annotated-hunk"
+  | "annotated-file";
 
 /** What a move does when it runs off the end of the stream it walks. */
 export type ReviewSelectionWrapPolicy = "clamp" | "wrap";
@@ -43,6 +49,7 @@ export const REVIEW_SELECTION_WRAP_POLICY: Readonly<
   hunk: "clamp",
   file: "clamp",
   note: "clamp",
+  guide: "clamp",
   "annotated-hunk": "clamp",
   "annotated-file": "wrap",
 });
@@ -109,6 +116,12 @@ export interface ReviewNavigationModel {
   notes?: readonly ReviewNoteCursor[];
   /** Effective stored-note identity from which an exact-note move begins. */
   activeNoteId?: string;
+  /**
+   * The guide's steps that are on screen, in guide order (`selectReviewGuideSteps`), and the
+   * step the active note belongs to: its thread's root, so a reply counts as its step.
+   */
+  guide?: readonly ReviewNoteCursor[];
+  activeGuideNoteId?: string;
 }
 
 /**
@@ -401,6 +414,41 @@ export function planReviewNoteMove(
     : null;
 }
 
+/**
+ * Plan a clamped move through the guide's steps, in the order the agent wrote them.
+ *
+ * From a step, the move goes `delta` steps along the guide and stops at either end. From
+ * anywhere else there is no "next" in a story told out of file order, so a forward move
+ * starts the guide at its first step and a backward one at its last.
+ */
+export function planReviewGuideMove(
+  steps: readonly ReviewNoteCursor[],
+  activeNoteId: string | undefined,
+  delta: number,
+): ReviewSelectionMoveTarget | null {
+  if (steps.length === 0 || delta === 0) {
+    return null;
+  }
+  const activeIndex = activeNoteId ? steps.findIndex((step) => step.noteId === activeNoteId) : -1;
+  let nextIndex: number;
+  if (activeIndex >= 0) {
+    nextIndex = clamp(activeIndex + delta, 0, steps.length - 1);
+    if (nextIndex === activeIndex) {
+      return null;
+    }
+  } else {
+    nextIndex =
+      delta > 0 ? Math.min(delta - 1, steps.length - 1) : Math.max(0, steps.length + delta);
+  }
+  const target = steps[nextIndex]!;
+  return {
+    fileKey: target.fileKey,
+    hunkIndex: target.hunkIndex,
+    activeNoteId: target.noteId,
+    reveal: { anchor: "hunk", scrollToNote: true },
+  };
+}
+
 /** Plan a move through only the hunks carrying notes. */
 function planAnnotatedHunkMove(
   model: ReviewNavigationModel,
@@ -473,6 +521,8 @@ export function planReviewSelectionMove(
         model.activeNoteId,
         move.delta,
       );
+    case "guide":
+      return planReviewGuideMove(model.guide ?? [], model.activeGuideNoteId, move.delta);
     case "annotated-hunk":
       return planAnnotatedHunkMove(model, selection, move.delta);
     case "annotated-file":

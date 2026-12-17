@@ -58,7 +58,7 @@ import {
   markActiveNote,
   renderNoteGroup,
   type WebNoteActionHints,
-  type WebNoteCardAction,
+  type WebNoteClickAction,
 } from "../notes/noteCards";
 import { reviewComposerPlacement, type WebNoteGroup } from "../notes/noteProjection";
 import { stabilizeLineAnnotations, type StableAnnotations } from "./stableAnnotations";
@@ -95,7 +95,7 @@ export interface PierreFileViewProps {
   /** The reader picked one line, or a range on one side, to write a note about. */
   onPickLines: (side: ReviewSide, start: number, end: number) => void;
   /** A card's action button, or a click on the card itself (`select`). */
-  onNoteAction: (action: WebNoteCardAction | "select", noteId: string) => void;
+  onNoteAction: (action: WebNoteClickAction, noteId: string) => void;
   /** The active note, marked with the accent where it is drawn in this file. */
   activeNoteId?: string | null;
   /** The note actions' shortcuts, for their tooltips and names. */
@@ -502,7 +502,7 @@ export function PierreFileView({
       const path = event.nativeEvent.composedPath();
       for (const target of path) {
         if (!(target instanceof Element)) continue;
-        const action = target.getAttribute("data-note-action") as WebNoteCardAction | null;
+        const action = target.getAttribute("data-note-action") as WebNoteClickAction | null;
         const card = target.closest("[data-note-id]");
         if (action && card) {
           onNoteAction(action, card.getAttribute("data-note-id")!);

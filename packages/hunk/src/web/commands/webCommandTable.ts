@@ -132,6 +132,8 @@ export const WEB_COMMAND_SUPPORT = {
   "hunk.review.nextAnnotatedHunk": IMPLEMENTED,
   "hunk.review.previousAnnotatedFile": IMPLEMENTED,
   "hunk.review.nextAnnotatedFile": IMPLEMENTED,
+  "hunk.review.previousGuideStep": IMPLEMENTED,
+  "hunk.review.nextGuideStep": IMPLEMENTED,
 } as const satisfies Record<AppCommandId, WebCommandSupport>;
 
 /**

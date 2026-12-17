@@ -211,6 +211,7 @@ Typical flow:
 Guidelines:
 
 - Work in the order that tells the clearest story, not necessarily file order
+- Your top-level notes are the guide: the user steps through them in the order you posted them (`(` / `)`, and each note shows `Step 2 of 7`), so post them in reading order, one `comment apply` batch where you can; replies stay with their step
 - Navigate before commenting so the user sees the code you're discussing
 - Use `highlight add --focus` to steer the user's eyes to the exact expression while you explain it, and `highlight clear` before moving to the next topic
 - Use `comment apply` for agent-generated batches and `comment add` for one-off notes

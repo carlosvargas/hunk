@@ -36,6 +36,8 @@ export interface StoredReviewNoteRenderMetadata {
   hasReplies?: boolean;
   hasNextSibling?: boolean;
   ancestorHasNextSibling?: readonly boolean[];
+  /** Where a guide step's root sits in the agent's guide (`selectReviewGuideStepsById`). */
+  guideStep?: { step: number; total: number };
   semanticallyStored: true;
 }
 
@@ -125,7 +127,10 @@ export function storedNoteToLiveComment(
   filePath: string,
   threadDepth = 0,
   hasReplies = false,
-  threadGuide?: Pick<StoredReviewNoteRenderMetadata, "ancestorHasNextSibling" | "hasNextSibling">,
+  threadGuide?: Pick<
+    StoredReviewNoteRenderMetadata,
+    "ancestorHasNextSibling" | "hasNextSibling" | "guideStep"
+  >,
 ): LiveComment & OptionalStoredReviewNoteRenderMetadata {
   const anchorLine = reviewNoteAnchorLine(note);
   return {
@@ -154,7 +159,10 @@ export function storedNoteToUserNote(
   filePath: string,
   threadDepth = 0,
   hasReplies = false,
-  threadGuide?: Pick<StoredReviewNoteRenderMetadata, "ancestorHasNextSibling" | "hasNextSibling">,
+  threadGuide?: Pick<
+    StoredReviewNoteRenderMetadata,
+    "ancestorHasNextSibling" | "hasNextSibling" | "guideStep"
+  >,
 ): UserReviewNote {
   const anchorLine = reviewNoteAnchorLine(note);
   return {
@@ -228,7 +236,10 @@ export function groupThreadedStoredNotesByFileId<T>(
     filePath: string,
     depth: number,
     hasReplies: boolean,
-    threadGuide: Pick<StoredReviewNoteRenderMetadata, "ancestorHasNextSibling" | "hasNextSibling">,
+    threadGuide: Pick<
+      StoredReviewNoteRenderMetadata,
+      "ancestorHasNextSibling" | "hasNextSibling" | "guideStep"
+    >,
   ) => T,
 ): Record<string, T[]> {
   const result: Record<string, T[]> = {};

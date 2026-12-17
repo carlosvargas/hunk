@@ -203,6 +203,8 @@ export function buildAppMenus({
       SEPARATOR,
       { commandId: "hunk.review.previousAnnotatedHunk", label: "Previous comment" },
       { commandId: "hunk.review.nextAnnotatedHunk", label: "Next comment" },
+      { commandId: "hunk.review.previousGuideStep", label: "Previous guide step" },
+      { commandId: "hunk.review.nextGuideStep", label: "Next guide step" },
       SEPARATOR,
       { commandId: "hunk.search.find", label: "Search diff content…" },
       { commandId: "hunk.search.next", label: "Next match" },

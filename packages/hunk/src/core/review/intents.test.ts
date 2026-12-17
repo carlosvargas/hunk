@@ -189,6 +189,54 @@ describe("selection movement intent", () => {
     ).toEqual({ actions: [] });
   });
 
+  test("steps through the agent's guide in the order it was written", () => {
+    const state: ReviewState = {
+      ...createTestReviewState(undefined, { showAgentNotes: true }),
+      liveNotes: [
+        createTestStoredNote({ id: "one", fileKey: "beta", hunkIndex: 1, line: 21 }),
+        createTestStoredNote({
+          id: "reply",
+          fileKey: "beta",
+          hunkIndex: 1,
+          line: 21,
+          parentId: "one",
+        }),
+        createTestStoredNote({ id: "two", fileKey: "alpha", hunkIndex: 0, line: 2 }),
+        createTestStoredNote({ id: "three", fileKey: "alpha", hunkIndex: 1, line: 12 }),
+      ],
+    };
+    const move = (from: ReviewState, delta: number) =>
+      planReviewIntent(from, { type: "selection/move", scope: "guide", delta }).actions[0];
+
+    // From outside the guide, forward starts it and backward starts at its end.
+    expect(move(state, 1)).toEqual({
+      type: "selection/select",
+      fileKey: "beta",
+      hunkIndex: 1,
+      activeNoteId: "one",
+      reveal: { anchor: "hunk", scrollToNote: true },
+    });
+    expect(move(state, -1)).toMatchObject({ fileKey: "alpha", activeNoteId: "three" });
+
+    // From a step, the next step is the next one written, back across files.
+    const atOne = { ...state, activeNoteId: "one", selection: { fileKey: "beta", hunkIndex: 1 } };
+    expect(move(atOne, 1)).toMatchObject({ fileKey: "alpha", hunkIndex: 0, activeNoteId: "two" });
+    expect(move(atOne, 2)).toMatchObject({ activeNoteId: "three" });
+    // A reply stands in its thread's step.
+    expect(move({ ...atOne, activeNoteId: "reply" }, 1)).toMatchObject({ activeNoteId: "two" });
+    // The guide stops at its ends.
+    expect(move(atOne, -1)).toBeUndefined();
+    const atThree = {
+      ...state,
+      activeNoteId: "three",
+      selection: { fileKey: "alpha", hunkIndex: 1 },
+    };
+    expect(move(atThree, 1)).toBeUndefined();
+    // A step in a filtered-out file is skipped.
+    expect(move({ ...atOne, filter: "alpha" }, 1)).toMatchObject({ activeNoteId: "two" });
+    expect(move({ ...atThree, filter: "alpha" }, -1)).toMatchObject({ activeNoteId: "two" });
+  });
+
   test("selects one exact visible note and rejects a mismatched location", () => {
     const state = {
       ...createTestReviewState(undefined, { showAgentNotes: true }),

@@ -775,6 +775,8 @@ export function ReviewApp({ session }: { session: ReviewSession }) {
       "hunk.review.nextAnnotatedHunk": semantic,
       "hunk.review.previousAnnotatedFile": semantic,
       "hunk.review.nextAnnotatedFile": semantic,
+      "hunk.review.previousGuideStep": semantic,
+      "hunk.review.nextGuideStep": semantic,
       // Note navigation walks the shared note order through the planner's `note` scope; the
       // catalog declares only its direction.
       "hunk.review.previousNote": ({ entry, count }) =>

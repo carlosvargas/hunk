@@ -334,6 +334,49 @@ test("walks annotated hunks with the keyboard", async ({ page }) => {
   );
 });
 
+test("tours the agent's guide in the order it was written", async ({ page }) => {
+  await openTestReview(page);
+  // The story starts in a later file, so guide order is not file order.
+  await addTestComment("src/gen/module-20.ts", 2, "Guide: start with the module");
+  await addTestComment("src/app/main.ts", 13, "Guide: then the threshold");
+  await addTestComment("src/gen/module-10.ts", 2, "Guide: finally its sibling");
+  const selectedFile = page.locator("section[data-selected] .file-path");
+  const step = (summary: string) => noteCard(page, summary).locator(".note-guide");
+
+  await expect(step("Guide: then the threshold")).toContainText("Step 2 of 3");
+
+  // `)` starts the guide at its first step, wherever the reader is.
+  await page.keyboard.press(")");
+  await expect(selectedFile).toHaveText("src/gen/module-20.ts");
+  await expect(noteCard(page, "Guide: start with the module")).toBeInViewport();
+  await expect(noteCard(page, "Guide: start with the module")).toHaveAttribute("data-active", "");
+  await expect(step("Guide: start with the module")).toContainText("Step 1 of 3");
+  await expect(
+    step("Guide: start with the module").getByRole("button", { name: /Previous step/ }),
+  ).toBeDisabled();
+
+  await page.keyboard.press(")");
+  await expect(selectedFile).toHaveText("src/app/main.ts");
+  await expect(noteCard(page, "Guide: then the threshold")).toBeInViewport();
+
+  // The card's own buttons step from that card.
+  await step("Guide: then the threshold")
+    .getByRole("button", { name: /Next step/ })
+    .click();
+  await expect(selectedFile).toHaveText("src/gen/module-10.ts");
+  await expect(noteCard(page, "Guide: finally its sibling")).toBeInViewport();
+  await expect(
+    step("Guide: finally its sibling").getByRole("button", { name: /Next step/ }),
+  ).toBeDisabled();
+
+  await page.keyboard.press("(");
+  await expect(selectedFile).toHaveText("src/app/main.ts");
+  await step("Guide: then the threshold")
+    .getByRole("button", { name: /Previous step/ })
+    .click();
+  await expect(selectedFile).toHaveText("src/gen/module-20.ts");
+});
+
 test("starts from a custom session theme and lets this browser override it", async ({ page }) => {
   await openTestReview(page, {
     config: [

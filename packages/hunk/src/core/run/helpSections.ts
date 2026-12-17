@@ -45,6 +45,10 @@ export const HELP_SECTIONS: readonly HelpSectionSpec[] = [
         commandIds: ["hunk.review.previousAnnotatedHunk", "hunk.review.nextAnnotatedHunk"],
         description: "annotated hunk / exact note",
       },
+      {
+        commandIds: ["hunk.review.previousGuideStep", "hunk.review.nextGuideStep"],
+        description: "previous / next guide step",
+      },
       { commandIds: ["hunk.search.find"], description: "search diff content" },
       {
         commandIds: ["hunk.search.next", "hunk.search.previous"],

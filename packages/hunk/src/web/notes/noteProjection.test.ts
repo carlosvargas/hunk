@@ -157,6 +157,43 @@ describe("planReviewFileNotes", () => {
     ]);
   });
 
+  test("numbers the agent's guide steps on their root cards, across files", () => {
+    // The agent wrote its guide starting in another file, then came here.
+    const elsewhere = createTestNote("elsewhere", 3, { fileKey: "file:b" });
+    const second = createTestNote("second", 41);
+    const reply = createTestNote("reply", 41, { parentId: "second" });
+    const third = createTestNote("third", 12);
+    const mine = createTestNote("mine", 13, { source: "user" });
+    const sidecar: ReviewSharedNote[] = [
+      {
+        note: createTestNote("side", 12, { source: "ai" }),
+        resolution: "active",
+        origin: "sidecar",
+      },
+    ];
+    const groups = planReviewFileNotes({
+      file: FILE,
+      state: {
+        liveNotes: stored(elsewhere, second, reply, third),
+        userNotes: stored(mine),
+        showAgentNotes: true,
+      },
+      sidecar,
+      now: 0,
+    });
+    const guide = Object.fromEntries(
+      groups.flatMap((group) => group.cards).map((card) => [card.id, card.guide]),
+    );
+
+    expect(guide).toEqual({
+      side: undefined,
+      second: { step: 2, total: 3, previousId: "elsewhere", nextId: "third" },
+      reply: undefined,
+      third: { step: 3, total: 3, previousId: "second" },
+      mine: undefined,
+    });
+  });
+
   test("names authors, ages, and locations in words, and marks stale ones", () => {
     const agent = createTestNote("agent", 12, { author: "sonnet" });
     const anonymous = createTestNote("anon", 41);

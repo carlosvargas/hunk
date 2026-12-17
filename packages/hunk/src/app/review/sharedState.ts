@@ -138,7 +138,11 @@ function sharedNotes(host: ReviewSessionHost): { notes: ReviewSharedNote[]; omit
   const files = host.getFiles();
   const fileIndex = indexReviewFiles(host.getDocument(), files);
   const storedByFileId = new Map<string, ReviewSharedNote[]>();
-  for (const { entry } of selectThreadedStoredReviewNotes(host.getSnapshot())) {
+  const snapshot = host.getSnapshot();
+  const arrival = new Map(
+    [...snapshot.liveNotes, ...snapshot.userNotes].map((entry, index) => [entry.note.id, index]),
+  );
+  for (const { entry } of selectThreadedStoredReviewNotes(snapshot)) {
     const file = fileIndex.fileByKey.get(entry.note.fileKey);
     if (!file || !isRenderableStoredReviewNote(entry)) continue;
     const notes = storedByFileId.get(file.id) ?? [];
@@ -146,6 +150,7 @@ function sharedNotes(host: ReviewSessionHost): { notes: ReviewSharedNote[]; omit
       note: entry.note,
       resolution: entry.resolution === "stale" ? "stale" : "active",
       origin: entry.note.source === "user" ? "user" : "live",
+      arrival: arrival.get(entry.note.id)!,
     });
     storedByFileId.set(file.id, notes);
   }

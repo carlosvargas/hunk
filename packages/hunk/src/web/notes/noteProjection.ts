@@ -17,7 +17,11 @@
 import { reviewCanonicalHunkLine, type ReviewHunkSpan } from "../../core/review/geometry";
 import { reviewNoteAge, reviewNoteThreadTitle } from "../../core/review/noteLabels";
 import { reviewNoteListOrigin } from "../../core/review/noteList";
-import { selectVisibleThreadedStoredReviewNotes } from "../../core/review/selectors";
+import {
+  selectReviewGuideStepsById,
+  selectVisibleThreadedStoredReviewNotes,
+  type ReviewGuideStep,
+} from "../../core/review/selectors";
 import {
   reviewNoteAnchorLine,
   reviewNoteOwnerHunkIndex,
@@ -63,6 +67,8 @@ export interface WebNoteCard {
   actions: ("reply" | "edit" | "delete")[];
   /** Draw the actions disabled, because the session that would apply them has ended. */
   actionsDisabled?: boolean;
+  /** Where this note sits in the agent's guide, for a step's root card (`Step 2 of 7`). */
+  guide?: ReviewGuideStep;
 }
 
 /** The cards that hang beside one line of one side. */
@@ -225,6 +231,7 @@ export function planReviewFileNotes({
   }
 
   // Threads arrive depth-first, so each reply follows its visible root.
+  const guide = selectReviewGuideStepsById(state);
   let current: WebNoteGroup | undefined;
   let threadId = "";
   for (const item of selectVisibleThreadedStoredReviewNotes(state)) {
@@ -234,16 +241,16 @@ export function planReviewFileNotes({
       current = place(note);
       threadId = note.id;
     }
-    current.cards.push(
-      cardFor(
-        note,
-        threadId,
-        note.source === "user" ? "user" : "live",
-        resolution === "stale",
-        item.visibleDepth,
-        now,
-      ),
+    const card = cardFor(
+      note,
+      threadId,
+      note.source === "user" ? "user" : "live",
+      resolution === "stale",
+      item.visibleDepth,
+      now,
     );
+    const step = guide.get(note.id);
+    current.cards.push(step ? { ...card, guide: step } : card);
   }
 
   return [...groups.values()];

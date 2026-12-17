@@ -74,6 +74,8 @@ export const ICON_PATHS = {
   ),
   /** A chevron pointing down. */
   "chevron-down": <path d="m4 6 4 4 4-4" />,
+  /** A chevron pointing left. */
+  "chevron-left": <path d="m10 4-4 4 4 4" />,
   /** A chevron pointing right. */
   "chevron-right": <path d="m6 4 4 4-4 4" />,
   /** A chevron pointing up. */

@@ -1635,6 +1635,48 @@ body {
   opacity: 0.5;
 }
 
+/* A guide step's place in the agent's tour, with the steps either side one click away. */
+.note-guide {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 4px;
+  padding: 1px 2px;
+  font-size: 12px;
+  color: var(--hunk-accent);
+  background: var(--hunk-accent-muted);
+  border-radius: 4px;
+}
+
+.note-guide-label {
+  padding: 0 2px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.note-guide-step {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.note-guide-step:hover:not(:disabled) {
+  color: var(--hunk-text);
+  background: var(--hunk-panel-alt);
+}
+
+.note-guide-step:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
 /* The thread's one quiet way in to a reply; an open composer takes its place. */
 .note-reply-row {
   display: flex;

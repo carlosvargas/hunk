@@ -133,10 +133,17 @@ export class ClientReviewStore {
     this.store.dispatch({ type: "notes/set-visibility", visible: state.showAgentNotes });
     const { activeNoteId, selection } = this.store.getSnapshot();
     this.store.dispatch({ type: "notes/clear", includeUser: true });
+    // The snapshot lists notes by file; arrival order is what the agent's guide is numbered by.
     const stored = (origin: "live" | "user"): ReviewStoredNote[] =>
       state.notes
         .filter((entry) => entry.origin === origin)
-        .map((entry) => ({ note: entry.note, resolution: entry.resolution }));
+        .map((entry, index) => ({ entry, index }))
+        .sort(
+          (left, right) =>
+            (left.entry.arrival ?? left.index) - (right.entry.arrival ?? right.index) ||
+            left.index - right.index,
+        )
+        .map(({ entry }) => ({ note: entry.note, resolution: entry.resolution }));
     this.store.dispatch({ type: "notes/add-live", notes: stored("live") });
     for (const note of stored("user")) this.store.dispatch({ type: "notes/add-user", note });
     // Clearing drops the reader's active note; it comes back when the snapshot still has it.
