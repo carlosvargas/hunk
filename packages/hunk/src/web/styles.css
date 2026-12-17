@@ -3108,3 +3108,109 @@ body {
   stroke-width: 4px;
   stroke-linejoin: round;
 }
+
+.stml-diagram-group,
+.stml-diagram-lane {
+  fill: transparent;
+  stroke: var(--hunk-muted);
+  stroke-width: 1;
+}
+
+.stml-diagram-group {
+  stroke-dasharray: 4 4;
+}
+
+.stml-diagram-lane {
+  fill: color-mix(in srgb, var(--hunk-panel-alt) 45%, transparent);
+  stroke-opacity: 0.5;
+}
+
+.stml-diagram-group-label {
+  fill: var(--hunk-muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  paint-order: stroke;
+  stroke: var(--hunk-panel);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+
+.stml-diagram-rule {
+  stroke: var(--hunk-note-border);
+}
+
+.stml-diagram-field {
+  /* Measured in the diagram's UI font (stmlDom.ts measureRun); keep the same face here. */
+  font-variant-numeric: tabular-nums;
+}
+
+.stml-sequence-lifeline {
+  stroke: var(--hunk-muted);
+  stroke-dasharray: 3 4;
+  stroke-opacity: 0.7;
+}
+
+.stml-sequence-label {
+  fill: var(--hunk-text);
+  font-size: 12px;
+  paint-order: stroke;
+  stroke: var(--hunk-panel);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+
+.stml-callstack {
+  margin: 0.4em 0;
+  font-size: 13px;
+}
+
+.stml-callstack-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.stml-callstack-list .stml-callstack-list {
+  margin-left: 0.55em;
+  padding-left: 1.1em;
+  border-left: 1px solid var(--hunk-note-border);
+}
+
+.stml-callstack-row {
+  display: flex;
+  gap: 0.5em;
+  align-items: baseline;
+  padding: 1px 0;
+}
+
+.stml-callstack-marker {
+  width: 1ch;
+  font-family: var(--code-font);
+  font-weight: 700;
+}
+
+.stml-callstack-label {
+  font-family: var(--code-font);
+}
+
+.stml-callstack-frame[data-change="added"] > .stml-callstack-row > .stml-callstack-label {
+  color: var(--hunk-added-sign-color);
+}
+
+.stml-callstack-frame[data-change="removed"] > .stml-callstack-row > .stml-callstack-label {
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+
+.stml-callstack-frame[data-change="changed"] > .stml-callstack-row {
+  background: color-mix(in srgb, var(--hunk-file-modified) 10%, transparent);
+  border-radius: 4px;
+}
+
+.stml-callstack-at {
+  color: var(--hunk-muted);
+  font-size: 12px;
+  margin-left: auto;
+  padding-left: 1em;
+}

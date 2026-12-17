@@ -14,7 +14,15 @@
 import { isInlineStmlRole, stmlTagRole } from "../review/stml";
 import { measureTextWidth, sliceTextByWidth } from "../../lib/text";
 import { decodeStmlEntities, parseStml, type StmlElement, type StmlNode } from "./parse";
-import { diagramPorts, placeDiagram, readDiagram, type DiagramSize } from "./diagram";
+import {
+  diagramGrouping,
+  diagramPorts,
+  placeDiagram,
+  readDiagram,
+  type DiagramSize,
+} from "./diagram";
+import { placeSequence, readSequence } from "./sequence";
+import { CALLSTACK_CHANGE_STYLE, readCallstack, type CallstackFrameSpec } from "./callstack";
 
 export interface StmlStyle {
   fg?: string;
@@ -540,25 +548,63 @@ function layoutDiagram(
   for (const message of spec.errors) errors.add(message);
   if (spec.nodes.length === 0) return [];
 
-  // Boxes: rounded border, one cell of padding, label wrapped to the note's width.
+  // Boxes: rounded border, one cell of padding, label wrapped to the note's width. An entity
+  // adds a rule under its title and one row per field, keys marked ◆ (primary) and ◇ (foreign).
   const maxInner = Math.max(4, width - 4);
   const labels = new Map<string, StmlLine[]>();
+  const fieldRows = new Map<string, StmlLine[]>();
   const sizes = new Map<string, DiagramSize>();
   for (const node of spec.nodes) {
-    const spans = node.children.flatMap((child) => inlineSpans(child, style));
+    const spans = node.children.flatMap((child) =>
+      inlineSpans(child, node.fields ? { ...style, bold: true } : style),
+    );
     const wrapped = spans.some((span) => span.text.trim() !== "")
       ? wrapSpans(spans, maxInner)
       : [{ spans: [{ ...style, text: node.id }] }];
     labels.set(node.id, wrapped);
-    const inner = Math.max(1, ...wrapped.map(lineWidth));
-    sizes.set(node.id, { width: inner + 4, height: wrapped.length + 2 });
+    let rows: StmlLine[] = [];
+    if (node.fields) {
+      const keyed = node.fields.some((field) => field.key);
+      rows = node.fields.map((field) => {
+        const marker: StmlSpan[] = !keyed
+          ? []
+          : field.key === "pk"
+            ? [{ text: "◆ ", fg: "accent" }]
+            : field.key === "fk"
+              ? [{ text: "◇ ", fg: "muted" }]
+              : [{ text: "  " }];
+        const text = field.children.flatMap((child) => inlineSpans(child, style));
+        return clipLine(
+          { spans: [...marker, ...(text.length > 0 ? text : [{ text: field.id }])] },
+          maxInner,
+        );
+      });
+      fieldRows.set(node.id, rows);
+    }
+    const inner = Math.max(1, ...wrapped.map(lineWidth), ...rows.map(lineWidth));
+    sizes.set(node.id, {
+      width: inner + 4,
+      height: wrapped.length + 2 + (node.fields ? rows.length + 1 : 0),
+    });
   }
 
+  const grouping = diagramGrouping(spec, (cluster) =>
+    cluster.label ? measureTextWidth(cluster.label) + 6 : 4,
+  );
   const placed = placeDiagram(
     spec.nodes.map((node) => node.id),
     spec.edges,
     sizes,
-    { nodeGap: 2, layerGap: 3, waypointWidth: 1 },
+    {
+      nodeGap: 2,
+      layerGap: 3,
+      waypointWidth: 1,
+      clusterPadX: 2,
+      clusterPadTop: 2,
+      clusterPadBottom: 2,
+      clusterGap: 2,
+    },
+    grouping,
   );
   const ports = diagramPorts(placed, 2);
   const labelRoom = Math.max(
@@ -568,6 +614,14 @@ function layoutDiagram(
   const grid = new DiagramGrid(placed.height, placed.width + labelRoom);
 
   const toneOf = new Map(spec.nodes.map((node) => [node.id, node.tone]));
+  const putText = (x: number, y: number, line: StmlLine) => {
+    for (const span of line.spans) {
+      for (const ch of span.text) {
+        grid.put(x, y, ch, span);
+        x += measureTextWidth(ch);
+      }
+    }
+  };
   for (const box of placed.nodes.values()) {
     if (box.dummy) continue;
     const borderStyle: StmlStyle = { fg: toneOf.get(box.id) ?? "note-border" };
@@ -586,15 +640,16 @@ function layoutDiagram(
       grid.put(right, y, "│", borderStyle);
       for (let x = box.x + 1; x < right; x++) grid.put(x, y, " ", {});
     }
-    labels.get(box.id)!.forEach((line, row) => {
-      let x = box.x + 2;
-      for (const span of line.spans) {
-        for (const ch of span.text) {
-          grid.put(x, box.y + 1 + row, ch, span);
-          x += measureTextWidth(ch);
-        }
-      }
-    });
+    const title = labels.get(box.id)!;
+    title.forEach((line, row) => putText(box.x + 2, box.y + 1 + row, line));
+    const rows = fieldRows.get(box.id);
+    if (rows) {
+      const rule = box.y + 1 + title.length;
+      grid.put(box.x, rule, "├", borderStyle);
+      grid.put(right, rule, "┤", borderStyle);
+      for (let x = box.x + 1; x < right; x++) grid.put(x, rule, "─", borderStyle);
+      rows.forEach((line, row) => putText(box.x + 2, rule + 1 + row, line));
+    }
   }
 
   const fanIn = new Map<string, number>();
@@ -606,6 +661,8 @@ function layoutDiagram(
     }
   }
 
+  // Edge labels go on last, so they can see the group borders and stay off them.
+  const edgeLabels: { text: string; name: string; spots: [number, number][] }[] = [];
   placed.chains.forEach((chain, index) => {
     const edge = spec.edges[index]!;
     const lineStyle: StmlStyle = { fg: edge.tone ?? "muted" };
@@ -625,7 +682,7 @@ function layoutDiagram(
         exitX = entryX;
       }
       const band = placed.layers[upper.layer]!;
-      const bus = band.top + band.height + 1;
+      const bus = band.bus + 1;
       const startY = upper.dummy ? upper.y : upper.y + upper.height;
       const endY = lower.y - 1;
       const points: [number, number][] = [
@@ -657,37 +714,269 @@ function layoutDiagram(
 
       const first = chain.reversed ? hop === chain.ids.length - 1 : hop === 1;
       if (first && edge.label) {
-        const text = edge.label;
-        const labelWidth = measureTextWidth(text);
-        const spots: [number, number][] = [
-          [exitX + 2, band.top + band.height],
-          [Math.max(exitX, entryX) + 2, bus],
-          [entryX + 2, endY],
-        ];
-        const spot = spots.find(([x, y]) => grid.free(x, y, labelWidth));
-        if (spot) {
-          let x = spot[0];
-          for (const ch of text) {
-            grid.put(x, spot[1], ch, { fg: "muted", italic: true });
-            x += measureTextWidth(ch);
+        // Beside the arrow on any row it runs down, nearest the source first; right of the
+        // line before left of it.
+        const labelWidth = measureTextWidth(edge.label);
+        const spots: [number, number][] = [];
+        const beside = (x: number, y: number) => {
+          for (let reach = 0; reach < 6; reach++) {
+            spots.push([x + 2 + reach, y], [x - 1 - labelWidth - reach, y]);
           }
-        } else {
-          errors.add(`no room for the label "${text}" on ${edge.from} → ${edge.to}`);
-        }
+        };
+        for (let y = startY; y < bus; y++) beside(exitX, y);
+        spots.push([Math.max(exitX, entryX) + 2, bus]);
+        for (let y = bus + 1; y <= endY; y++) beside(entryX, y);
+        edgeLabels.push({ text: edge.label, name: `${edge.from} → ${edge.to}`, spots });
       }
     }
   });
 
-  const drawn = grid.lines();
+  // Group and lane frames: dashed, square-cornered, drawn after the arrows so an arrow that
+  // crosses one joins it (┼) instead of breaking; the label sits in the top border.
+  const frameCells = new Set<string>();
+  for (const frame of placed.clusters) {
+    const cluster = spec.clusters[frame.index]!;
+    const frameStyle: StmlStyle = { fg: cluster.tone ?? "muted" };
+    const right = frame.x + frame.width - 1;
+    const bottom = frame.y + frame.height - 1;
+    if (cluster.label) {
+      // In the top border, or just inside it when arrows take the border's free stretches.
+      const text = ` ${cluster.label} `;
+      const textWidth = measureTextWidth(text);
+      let placedLabel = false;
+      for (const [row, start] of [
+        [frame.y, frame.x + 2],
+        [frame.y + 1, frame.x + 1],
+      ] as const) {
+        for (let x = start; !placedLabel && x + textWidth <= right; x++) {
+          if (grid.free(x, row, textWidth)) {
+            putText(x, row, { spans: [{ ...frameStyle, text, bold: true }] });
+            placedLabel = true;
+          }
+        }
+      }
+      // Still nowhere: the label sits on the border and the arrow passes behind it.
+      if (!placedLabel)
+        putText(frame.x + 2, frame.y, { spans: [{ ...frameStyle, text, bold: true }] });
+    }
+    for (let x = frame.x; x <= right; x++) {
+      for (const y of [frame.y, bottom]) if (!grid.get(x, y)) frameCells.add(`${x},${y}`);
+    }
+    for (let y = frame.y; y <= bottom; y++) {
+      for (const x of [frame.x, right]) if (!grid.get(x, y)) frameCells.add(`${x},${y}`);
+    }
+    for (let x = frame.x; x < right; x++) {
+      grid.link(x, frame.y, x + 1, frame.y, frameStyle, true);
+      grid.link(x, bottom, x + 1, bottom, frameStyle, true);
+    }
+    for (let y = frame.y; y < bottom; y++) {
+      grid.link(frame.x, y, frame.x, y + 1, frameStyle, true);
+      grid.link(right, y, right, y + 1, frameStyle, true);
+    }
+  }
+
+  for (const label of edgeLabels) {
+    const labelWidth = measureTextWidth(label.text);
+    // A label may cover a stretch of dashed group border, but never an arrow or a box.
+    const overFrame = (x: number, y: number) => {
+      for (let i = 0; i < labelWidth; i++) {
+        if (!grid.inside(x + i, y)) return false;
+        if (grid.get(x + i, y) && !frameCells.has(`${x + i},${y}`)) return false;
+      }
+      return true;
+    };
+    const spot =
+      label.spots.find(([x, y]) => grid.free(x - 1, y, labelWidth + 2)) ??
+      label.spots.find(([x, y]) => grid.free(x, y, labelWidth)) ??
+      label.spots.find(([x, y]) => overFrame(x, y));
+    if (spot) {
+      putText(spot[0], spot[1], { spans: [{ text: label.text, fg: "muted", italic: true }] });
+    } else {
+      errors.add(`no room for the label "${label.text}" on ${label.name}`);
+    }
+  }
+
+  return fitDrawn(grid.lines(), width, "diagram", errors);
+}
+
+/** Center drawn rows in the note, or clip them to it and say so. */
+function fitDrawn(drawn: StmlLine[], width: number, tag: string, errors: LayoutErrors): StmlLine[] {
   const drawnWidth = Math.max(0, ...drawn.map(lineWidth));
   if (drawnWidth > width) {
-    errors.add(`<diagram> is ${drawnWidth} cells wide and the note ${width}; clipped`);
+    errors.add(`<${tag}> is ${drawnWidth} cells wide and the note ${width}; clipped`);
     return drawn.map((line) => clipLine(line, width));
   }
   const offset = Math.floor((width - drawnWidth) / 2);
   return offset > 0
     ? drawn.map((line) => ({ spans: [{ text: " ".repeat(offset) }, ...line.spans] }))
     : drawn;
+}
+
+// --- sequence diagrams ---
+//
+// Actor boxes across the top, dashed lifelines down from each, and one message per two rows:
+// its label, then its arrow. A message an actor sends itself loops right of its lifeline.
+
+function layoutSequence(
+  el: StmlElement,
+  width: number,
+  style: StmlStyle,
+  errors: LayoutErrors,
+): StmlLine[] {
+  const spec = readSequence(el);
+  for (const message of spec.errors) errors.add(message);
+  if (spec.actors.length === 0) return [];
+
+  const maxActor = Math.max(4, Math.min(24, width - 4));
+  const actorLabels = spec.actors.map((actor) => {
+    const spans = actor.children.flatMap((child) => inlineSpans(child, { ...style, bold: true }));
+    return spans.some((span) => span.text.trim() !== "")
+      ? wrapSpans(spans, maxActor)
+      : [{ spans: [{ ...style, bold: true, text: actor.id }] }];
+  });
+  const actorWidths = actorLabels.map((lines) => Math.max(1, ...lines.map(lineWidth)) + 4);
+  const headerHeight = Math.max(...actorLabels.map((lines) => lines.length)) + 2;
+  const messageLabels = spec.messages.map((message): StmlLine => {
+    const spans = message.children
+      .flatMap((child) => inlineSpans(child, style))
+      .map((span) => ({ ...span, text: span.text.replaceAll("\n", " ") }));
+    const line = wrapSpans(spans, Number.MAX_SAFE_INTEGER)[0] ?? { spans: [] };
+    return clipLine(line, Math.max(8, width - 8));
+  });
+
+  const { centers, width: total } = placeSequence(
+    actorWidths,
+    spec.messages.map((message, index) => ({
+      from: message.from,
+      to: message.to,
+      labelWidth: lineWidth(messageLabels[index]!),
+    })),
+    { gap: 2, labelPad: 2, loopWidth: 4 },
+  );
+  const height = headerHeight + 1 + spec.messages.length * 2 + 1;
+  const grid = new DiagramGrid(height, total + 1);
+  const putLine = (x: number, y: number, line: StmlLine) => {
+    for (const span of line.spans) {
+      for (const ch of span.text) {
+        grid.put(x, y, ch, span);
+        x += measureTextWidth(ch);
+      }
+    }
+  };
+
+  spec.actors.forEach((actor, index) => {
+    const boxWidth = actorWidths[index]!;
+    const left = centers[index]! - Math.floor(boxWidth / 2);
+    const right = left + boxWidth - 1;
+    const bottom = headerHeight - 1;
+    const border: StmlStyle = { fg: actor.tone ?? "note-border" };
+    for (let x = left; x <= right; x++) {
+      const corner = x === left || x === right;
+      grid.put(x, 0, corner ? (x === left ? "╭" : "╮") : "─", border);
+      grid.put(x, bottom, corner ? (x === left ? "╰" : "╯") : "─", border);
+    }
+    for (let y = 1; y < bottom; y++) {
+      grid.put(left, y, "│", border);
+      grid.put(right, y, "│", border);
+    }
+    grid.put(centers[index]!, bottom, "┬", border);
+    actorLabels[index]!.forEach((line, row) => {
+      const offset = Math.floor((boxWidth - 4 - lineWidth(line)) / 2);
+      putLine(left + 2 + offset, 1 + row, line);
+    });
+    for (let y = headerHeight; y < height; y++) grid.put(centers[index]!, y, "┆", { fg: "muted" });
+  });
+
+  spec.messages.forEach((message, index) => {
+    const row = headerHeight + 1 + index * 2;
+    const label = messageLabels[index]!;
+    const labelWidth = lineWidth(label);
+    const lineStyle: StmlStyle = { fg: message.tone ?? "muted" };
+    const dash = message.dashed ? "┄" : "─";
+    const from = centers[message.from]!;
+    const to = centers[message.to]!;
+    if (message.from === message.to) {
+      grid.put(from, row, "├", lineStyle);
+      grid.put(from + 1, row, dash, lineStyle);
+      grid.put(from + 2, row, dash, lineStyle);
+      grid.put(from + 3, row, "╮", lineStyle);
+      grid.put(from + 1, row + 1, "◄", lineStyle);
+      grid.put(from + 2, row + 1, dash, lineStyle);
+      grid.put(from + 3, row + 1, "╯", lineStyle);
+      putLine(from + 5, row, label);
+      return;
+    }
+    const left = Math.min(from, to);
+    const right = Math.max(from, to);
+    for (let x = left + 1; x < right; x++) grid.put(x, row + 1, dash, lineStyle);
+    if (to > from) grid.put(to - 1, row + 1, "►", lineStyle);
+    else grid.put(to + 1, row + 1, "◄", lineStyle);
+    const start = Math.min(
+      right - 1 - labelWidth,
+      Math.max(left + 2, Math.floor((left + right) / 2 - labelWidth / 2)),
+    );
+    putLine(start, row, label);
+  });
+
+  return fitDrawn(grid.lines(), width, "sequence", errors);
+}
+
+// --- call stacks ---
+//
+// One row per frame, indented under its caller with tree connectors. Changed frames carry a
+// marker (+ added, − removed, ~ changed); a removed frame is struck through; `at` trails dim.
+
+function layoutCallstack(
+  el: StmlElement,
+  width: number,
+  style: StmlStyle,
+  errors: LayoutErrors,
+): StmlLine[] {
+  const spec = readCallstack(el);
+  for (const message of spec.errors) errors.add(message);
+  const anyChange = (frames: CallstackFrameSpec[]): boolean =>
+    frames.some((frame) => frame.change !== undefined || anyChange(frame.frames));
+  const marked = anyChange(spec.frames);
+  const lines: StmlLine[] = [];
+
+  const walk = (frames: CallstackFrameSpec[], prefix: string, depth: number) => {
+    frames.forEach((frame, index) => {
+      const last = index === frames.length - 1;
+      const connector = depth === 0 ? "" : last ? "└─ " : "├─ ";
+      const continuation = depth === 0 ? "" : last ? "   " : "│  ";
+      const change = frame.change ? CALLSTACK_CHANGE_STYLE[frame.change] : undefined;
+      const marker: StmlSpan[] = marked
+        ? [{ text: change ? `${change.marker} ` : "  ", fg: change?.tone, bold: true }]
+        : [];
+      const labelStyle: StmlStyle = {
+        ...style,
+        ...(frame.change === "added" ? { fg: "success" } : {}),
+        ...(frame.change === "removed" ? { strike: true, dim: true } : {}),
+        ...(frame.tone ? { fg: frame.tone } : {}),
+      };
+      const label = frame.children.flatMap((child) => inlineSpans(child, labelStyle));
+      // The whitespace around nested frames is markup layout, not label text.
+      while (label.length > 0 && label[label.length - 1]!.text.trim() === "") label.pop();
+      const lastSpan = label[label.length - 1];
+      if (lastSpan) label[label.length - 1] = { ...lastSpan, text: lastSpan.text.trimEnd() };
+      const at: StmlSpan[] = frame.at ? [{ text: "  " }, { text: frame.at, fg: "muted" }] : [];
+      const head = prefix + connector;
+      const headWidth = measureTextWidth(head) + (marked ? 2 : 0);
+      const wrapped = wrapSpans([...label, ...at], Math.max(8, width - headWidth));
+      wrapped.forEach((line, row) => {
+        lines.push({
+          spans: [
+            { text: row === 0 ? head : prefix + continuation, fg: "muted" },
+            ...(row === 0 ? marker : marked ? [{ text: "  " }] : []),
+            ...line.spans,
+          ].filter((span) => span.text !== ""),
+        });
+      });
+      walk(frame.frames, prefix + continuation, depth + 1);
+    });
+  };
+  walk(spec.frames, "", 0);
+  return lines.map((line) => clipLine(line, width));
 }
 
 // --- block layout ---
@@ -1037,6 +1326,28 @@ function layoutBlock(
     case "diagram-edge":
       errors.add("<edge> belongs inside a <diagram>; dropped");
       return [];
+
+    case "sequence":
+      return layoutSequence(el, width, style, errors);
+
+    case "callstack":
+      return layoutCallstack(el, width, style, errors);
+
+    case "diagram-group":
+    case "diagram-lane":
+    case "diagram-entity":
+    case "diagram-field":
+    case "sequence-actor":
+    case "sequence-message":
+    case "callstack-frame": {
+      const home = role.startsWith("diagram")
+        ? "diagram"
+        : role.startsWith("sequence")
+          ? "sequence"
+          : "callstack";
+      errors.add(`<${tag}> belongs inside a <${home}>; drawn as plain content`);
+      return layoutBlockNodes(el.children, width, style, errors);
+    }
 
     default: {
       errors.add(`unknown tag <${tag}>`);

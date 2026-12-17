@@ -144,6 +144,55 @@ SVG in the browser review). Name boxes and edges, never positions:
 points back up is drawn with its arrow at the top. Keep diagrams small (a few
 boxes per layer): a terminal note clips what doesn't fit and reports it.
 
+Groups, lanes, and tables inside a diagram. \`<group label>\` frames the nodes
+it holds and may nest (a software map: system, container, component);
+\`<lane label>\` is a full-height column (swimlanes). \`<entity>\` is a table
+box; an edge may name a field as \`entity.field\`:
+
+\`\`\`stml
+<diagram>
+  <lane label="Web">
+    <node id="page">Plans page</node>
+  </lane>
+  <lane label="Rails">
+    <node id="ctrl">PlansController</node>
+    <entity id="offers" label="offers">
+      <field key="pk">id <dim>uuid</dim></field>
+      <field key="fk">user_id</field>
+    </entity>
+  </lane>
+  <edge from="page" to="ctrl" label="GET /plans"/>
+  <edge from="ctrl" to="offers.user_id"/>
+</diagram>
+\`\`\`
+
+Sequence (actors across the top, messages in order; a message from an
+actor to itself loops; \`style="dashed"\` for replies):
+
+\`\`\`stml
+<sequence>
+  <actor id="web">Browser</actor>
+  <actor id="api">Rails</actor>
+  <msg from="web" to="api">GET /plans</msg>
+  <msg from="api" to="api">eligible?</msg>
+  <msg from="api" to="web" style="dashed">200 plans</msg>
+</sequence>
+\`\`\`
+
+Call stack (outermost caller first; \`change\` is added, removed, or changed;
+\`at\` says where the frame lives):
+
+\`\`\`stml
+<callstack>
+  <frame at="plans_controller.rb:12">PlansController#show
+    <frame change="changed">Eligibility.check
+      <frame change="added" at="offer.rb:40">Offer.for</frame>
+      <frame change="removed">LegacyOffer.for</frame>
+    </frame>
+  </frame>
+</callstack>
+\`\`\`
+
 Keyboard token:
 
 \`\`\`stml

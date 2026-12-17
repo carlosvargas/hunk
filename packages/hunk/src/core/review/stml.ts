@@ -43,7 +43,21 @@ export type StmlBlockRole =
   // the agent: the agent names boxes and the arrows between them, each surface draws them.
   | "diagram"
   | "diagram-node"
-  | "diagram-edge";
+  | "diagram-edge"
+  // Frames inside a diagram: a group (nestable, for software maps) or a full-height lane.
+  | "diagram-group"
+  | "diagram-lane"
+  // A table box inside a diagram, and its rows; an edge may name `table.field`.
+  | "diagram-entity"
+  | "diagram-field"
+  // A sequence diagram (`core/stml/sequence.ts`): actors across the top, messages in order.
+  | "sequence"
+  | "sequence-actor"
+  | "sequence-message"
+  // A call stack (`core/stml/callstack.ts`): nested frames, each marked added, removed, or
+  // changed by the change under review.
+  | "callstack"
+  | "callstack-frame";
 
 export type StmlTagRole = StmlInlineRole | StmlBlockRole;
 
@@ -97,6 +111,18 @@ const TAG_ROLES: Readonly<Record<string, StmlTagRole>> = {
   flow: "diagram",
   node: "diagram-node",
   edge: "diagram-edge",
+  group: "diagram-group",
+  lane: "diagram-lane",
+  entity: "diagram-entity",
+  field: "diagram-field",
+  sequence: "sequence",
+  actor: "sequence-actor",
+  participant: "sequence-actor",
+  msg: "sequence-message",
+  message: "sequence-message",
+  callstack: "callstack",
+  calls: "callstack",
+  frame: "callstack-frame",
 };
 
 const INLINE_ROLES: ReadonlySet<StmlTagRole> = new Set<StmlInlineRole>([

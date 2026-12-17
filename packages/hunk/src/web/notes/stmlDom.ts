@@ -19,7 +19,19 @@ import {
   type StmlElement,
   type StmlNode,
 } from "../../core/stml/parse";
-import { diagramPorts, placeDiagram, readDiagram, type DiagramSize } from "../../core/stml/diagram";
+import {
+  diagramGrouping,
+  diagramPorts,
+  placeDiagram,
+  readDiagram,
+  type DiagramSize,
+} from "../../core/stml/diagram";
+import { placeSequence, readSequence } from "../../core/stml/sequence";
+import {
+  CALLSTACK_CHANGE_STYLE,
+  readCallstack,
+  type CallstackFrameSpec,
+} from "../../core/stml/callstack";
 import { stmlColorTarget, stmlTagRole, type StmlTagRole } from "../../core/review/stml";
 import { revealReviewHiddenText } from "../../core/review/hiddenText";
 
@@ -58,6 +70,15 @@ const ROLE_ELEMENTS: Record<StmlTagRole, string> = {
   diagram: "figure",
   "diagram-node": "div",
   "diagram-edge": "span",
+  "diagram-group": "div",
+  "diagram-lane": "div",
+  "diagram-entity": "div",
+  "diagram-field": "div",
+  sequence: "figure",
+  "sequence-actor": "div",
+  "sequence-message": "div",
+  callstack: "div",
+  "callstack-frame": "div",
 };
 
 /** A positive cell count from an attribute, clamped to something a note can afford. */
@@ -211,6 +232,60 @@ function labelLines(runs: LabelRun[], family: string): LabelRun[][] {
     .filter((line, index, all) => line.length > 0 || (index > 0 && index < all.length - 1));
 }
 
+/** Append styled runs to an SVG <text> as <tspan>s. */
+function appendRuns(text: SVGTextElement, runs: LabelRun[]) {
+  for (const run of runs) {
+    const span = svgElement("tspan", {});
+    span.textContent = run.text;
+    if (run.bold) span.setAttribute("font-weight", "600");
+    if (run.italic) span.setAttribute("font-style", "italic");
+    if (run.dim) span.setAttribute("class", "stml-diagram-dim");
+    if (run.color) span.style.fill = run.color;
+    text.append(span);
+  }
+}
+
+const runsWidth = (runs: LabelRun[], family: string) =>
+  runs.reduce((total, run) => total + measureRun(run, family), 0);
+
+/** One-line runs: line breaks become spaces. */
+const oneLine = (runs: LabelRun[]) =>
+  runs.map((run) => ({ ...run, text: run.text === "\n" ? " " : run.text }));
+
+function uiFont() {
+  return (
+    getComputedStyle(document.documentElement).getPropertyValue("--ui-font").trim() ||
+    "system-ui, sans-serif"
+  );
+}
+
+/** An arrowhead marker with an id unique to this page, added to `svg`'s defs. */
+function arrowMarker(svg: SVGSVGElement) {
+  const markerId = `stml-diagram-arrow-${++diagramSerial}`;
+  const defs = svgElement("defs", {});
+  const marker = svgElement("marker", {
+    id: markerId,
+    viewBox: "0 0 10 10",
+    refX: 9,
+    refY: 5,
+    markerWidth: 7,
+    markerHeight: 7,
+    orient: "auto-start-reverse",
+  });
+  marker.append(svgElement("path", { d: "M0,0 L10,5 L0,10 z", class: "stml-diagram-arrowhead" }));
+  defs.append(marker);
+  svg.append(defs);
+  return `url(#${markerId})`;
+}
+
+/** Color a box by its tone: the tone's stroke over a faint wash of it. */
+function applyTone(rect: SVGElement, tone: string | undefined) {
+  const color = stmlCssColor(tone);
+  if (!color) return;
+  rect.style.stroke = color;
+  rect.style.fill = `color-mix(in srgb, ${color} 14%, var(--hunk-panel))`;
+}
+
 /** An orthogonal path through `points`, with its corners rounded. */
 function roundedPath(points: [number, number][], radius: number) {
   let d = `M ${points[0]![0]} ${points[0]![1]}`;
@@ -259,36 +334,84 @@ function simplify(points: [number, number][]) {
   return out;
 }
 
+interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+const overlaps = (a: Rect, b: Rect) =>
+  a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+
+const FIELD_RULE_GAP = 8;
+const GROUP_LABEL_SIZE = 12;
+
 function renderDiagram(node: StmlElement): Node {
   const spec = readDiagram(node);
   const figure = document.createElement("figure");
   figure.className = "stml-diagram";
   if (spec.nodes.length === 0) return figure;
 
-  const family =
-    getComputedStyle(document.documentElement).getPropertyValue("--ui-font").trim() ||
-    "system-ui, sans-serif";
+  const family = uiFont();
   const lines = new Map<string, LabelRun[][]>();
+  const fieldLines = new Map<string, LabelRun[][]>();
   const sizes = new Map<string, DiagramSize>();
   for (const box of spec.nodes) {
-    const runs = labelRuns(box.children);
+    const runs = labelRuns(box.children, box.fields ? { bold: true } : {});
     const wrapped = labelLines(runs.length > 0 ? runs : [{ text: box.id }], family);
     lines.set(box.id, wrapped);
+    let rows: LabelRun[][] = [];
+    if (box.fields) {
+      const keyed = box.fields.some((field) => field.key);
+      rows = box.fields.map((field) => {
+        const marker: LabelRun[] = !keyed
+          ? []
+          : field.key === "pk"
+            ? [{ text: "◆ ", color: "var(--hunk-accent)" }]
+            : field.key === "fk"
+              ? [{ text: "◇ ", dim: true }]
+              : [{ text: "◇ ", color: "transparent" }];
+        const text = oneLine(labelRuns(field.children));
+        return [...marker, ...(text.length > 0 ? text : [{ text: field.id }])];
+      });
+      fieldLines.set(box.id, rows);
+    }
     const width = Math.max(
       24,
-      ...wrapped.map((line) => line.reduce((total, run) => total + measureRun(run, family), 0)),
+      ...wrapped.map((line) => runsWidth(line, family)),
+      ...rows.map((line) => runsWidth(line, family)),
     );
     sizes.set(box.id, {
       width: Math.ceil(width) + NODE_PAD_X * 2,
-      height: wrapped.length * LINE_HEIGHT + NODE_PAD_Y * 2,
+      height:
+        (wrapped.length + rows.length) * LINE_HEIGHT +
+        NODE_PAD_Y * 2 +
+        (box.fields ? FIELD_RULE_GAP : 0),
     });
   }
 
+  const grouping = diagramGrouping(spec, (cluster) =>
+    cluster.label
+      ? Math.ceil(
+          measureRun({ text: cluster.label, bold: true }, family) * (GROUP_LABEL_SIZE / FONT_SIZE),
+        ) + 36
+      : 28,
+  );
   const placed = placeDiagram(
     spec.nodes.map((box) => box.id),
     spec.edges,
     sizes,
-    { nodeGap: 28, layerGap: 44, waypointWidth: 12 },
+    {
+      nodeGap: 28,
+      layerGap: 44,
+      waypointWidth: 12,
+      clusterPadX: 14,
+      clusterPadTop: 30,
+      clusterPadBottom: 14,
+      clusterGap: 24,
+    },
+    grouping,
   );
   const ports = diagramPorts(placed, 14);
   const margin = 4;
@@ -312,23 +435,42 @@ function renderDiagram(node: StmlElement): Node {
     height,
     role: "img",
   });
-  const markerId = `stml-diagram-arrow-${++diagramSerial}`;
-  const defs = svgElement("defs", {});
-  const marker = svgElement("marker", {
-    id: markerId,
-    viewBox: "0 0 10 10",
-    refX: 9,
-    refY: 5,
-    markerWidth: 7,
-    markerHeight: 7,
-    orient: "auto-start-reverse",
-  });
-  marker.append(svgElement("path", { d: "M0,0 L10,5 L0,10 z", class: "stml-diagram-arrowhead" }));
-  defs.append(marker);
-  svg.append(defs);
+  const arrow = arrowMarker(svg);
+
+  // Group and lane frames sit behind everything, outermost first.
+  const frameLayer = svgElement("g", { class: "stml-diagram-groups" });
+  const groupLabels = svgElement("g", { class: "stml-diagram-group-labels" });
+  for (const frame of placed.clusters) {
+    const cluster = spec.clusters[frame.index]!;
+    const rect = svgElement("rect", {
+      x: frame.x,
+      y: frame.y,
+      width: frame.width,
+      height: frame.height,
+      rx: 10,
+      class: cluster.lane ? "stml-diagram-lane" : "stml-diagram-group",
+    });
+    const tone = stmlCssColor(cluster.tone);
+    if (tone) {
+      rect.style.stroke = tone;
+      rect.style.fill = `color-mix(in srgb, ${tone} 6%, transparent)`;
+    }
+    frameLayer.append(rect);
+    if (cluster.label) {
+      const text = svgElement("text", {
+        x: frame.x + 12,
+        y: frame.y + 19,
+        class: "stml-diagram-group-label",
+      });
+      text.textContent = revealReviewHiddenText(cluster.label);
+      if (tone) text.style.fill = tone;
+      groupLabels.append(text);
+    }
+  }
 
   const edgeLayer = svgElement("g", { class: "stml-diagram-edges" });
   const labelLayer = svgElement("g", { class: "stml-diagram-labels" });
+  const taken: Rect[] = [...placed.nodes.values()].filter((box) => !box.dummy);
   placed.chains.forEach((chain, index) => {
     const edge = spec.edges[index]!;
     const points: [number, number][] = [];
@@ -337,7 +479,7 @@ function renderDiagram(node: StmlElement): Node {
       const lower = placed.nodes.get(chain.ids[hop]!)!;
       const port = ports.get(`${index}:${hop}`)!;
       const band = placed.layers[upper.layer]!;
-      const bus = band.top + band.height + 44 / 2;
+      const bus = band.bus + 44 / 2;
       const start = upper.dummy ? upper.y : upper.y + upper.height;
       points.push([port.exit, start], [port.exit, bus], [port.entry, bus], [port.entry, lower.y]);
       if (lower.dummy) points.push([port.entry, lower.y + lower.height]);
@@ -345,7 +487,7 @@ function renderDiagram(node: StmlElement): Node {
     const path = svgElement("path", {
       d: roundedPath(simplify(points), 8),
       class: "stml-diagram-edge",
-      [chain.reversed ? "marker-start" : "marker-end"]: `url(#${markerId})`,
+      [chain.reversed ? "marker-start" : "marker-end"]: arrow,
     });
     if (edge.dashed) path.setAttribute("stroke-dasharray", "5 4");
     const tone = stmlCssColor(edge.tone);
@@ -353,12 +495,32 @@ function renderDiagram(node: StmlElement): Node {
     edgeLayer.append(path);
 
     if (edge.label) {
+      // Beside the line where it leaves its box: right, then left, then a row further along,
+      // skipping spots that would cover another label or a box.
       const [x, y] = chain.reversed ? points[points.length - 1]! : points[0]!;
-      const text = svgElement("text", {
-        x: x + 6,
-        y: chain.reversed ? y - 10 : y + 14,
-        class: "stml-diagram-edge-label",
+      const labelWidth = measureRun({ text: edge.label, italic: true }, family) * (12 / FONT_SIZE);
+      const step = chain.reversed ? -16 : 16;
+      const firstBaseline = chain.reversed ? y - 10 : y + 14;
+      const candidates: [number, number][] = [];
+      for (let row = 0; row < 3; row++) {
+        candidates.push(
+          [x + 6, firstBaseline + row * step],
+          [x - 6 - labelWidth, firstBaseline + row * step],
+        );
+      }
+      const rectAt = ([left, baseline]: [number, number]): Rect => ({
+        x: left - 2,
+        y: baseline - 11,
+        width: labelWidth + 4,
+        height: 15,
       });
+      const spot =
+        candidates.find((candidate) => {
+          const rect = rectAt(candidate);
+          return rect.x >= -margin && !taken.some((other) => overlaps(rect, other));
+        }) ?? candidates[0]!;
+      taken.push(rectAt(spot));
+      const text = svgElement("text", { x: spot[0], y: spot[1], class: "stml-diagram-edge-label" });
       text.textContent = revealReviewHiddenText(edge.label);
       labelLayer.append(text);
     }
@@ -376,34 +538,221 @@ function renderDiagram(node: StmlElement): Node {
       height: box.height,
       rx: 8,
     });
-    const tone = stmlCssColor(toneOf.get(box.id));
-    if (tone) {
-      rect.style.stroke = tone;
-      rect.style.fill = `color-mix(in srgb, ${tone} 14%, var(--hunk-panel))`;
-    }
+    applyTone(rect, toneOf.get(box.id));
     group.append(rect);
-    lines.get(box.id)!.forEach((line, row) => {
+    const title = lines.get(box.id)!;
+    title.forEach((line, row) => {
       const text = svgElement("text", {
         x: box.x + NODE_PAD_X,
         y: box.y + NODE_PAD_Y + row * LINE_HEIGHT + FONT_SIZE,
       });
-      for (const run of line) {
-        const span = svgElement("tspan", {});
-        span.textContent = run.text;
-        if (run.bold) span.setAttribute("font-weight", "600");
-        if (run.italic) span.setAttribute("font-style", "italic");
-        if (run.dim) span.setAttribute("class", "stml-diagram-dim");
-        if (run.color) span.style.fill = run.color;
-        text.append(span);
-      }
+      appendRuns(text, line);
       group.append(text);
     });
+    const rows = fieldLines.get(box.id);
+    if (rows) {
+      const ruleY = box.y + NODE_PAD_Y + title.length * LINE_HEIGHT + FIELD_RULE_GAP / 2;
+      group.append(
+        svgElement("line", {
+          x1: box.x,
+          x2: box.x + box.width,
+          y1: ruleY,
+          y2: ruleY,
+          class: "stml-diagram-rule",
+        }),
+      );
+      rows.forEach((line, row) => {
+        const text = svgElement("text", {
+          x: box.x + NODE_PAD_X,
+          y: ruleY + FIELD_RULE_GAP / 2 + row * LINE_HEIGHT + FONT_SIZE,
+          class: "stml-diagram-field",
+        });
+        appendRuns(text, line);
+        group.append(text);
+      });
+    }
     nodeLayer.append(group);
   }
 
-  svg.append(edgeLayer, nodeLayer, labelLayer);
+  svg.append(frameLayer, edgeLayer, nodeLayer, groupLabels, labelLayer);
   figure.append(svg);
   return figure;
+}
+
+// --- sequence diagrams -------------------------------------------------------------------
+
+const MESSAGE_ROW = 40;
+const LOOP_WIDTH = 26;
+
+function renderSequence(node: StmlElement): Node {
+  const spec = readSequence(node);
+  const figure = document.createElement("figure");
+  figure.className = "stml-diagram stml-sequence";
+  if (spec.actors.length === 0) return figure;
+
+  const family = uiFont();
+  const actorLines = spec.actors.map((actor) => {
+    const runs = labelRuns(actor.children, { bold: true });
+    return labelLines(runs.length > 0 ? runs : [{ text: actor.id, bold: true }], family);
+  });
+  const actorWidths = actorLines.map(
+    (lines) =>
+      Math.ceil(Math.max(24, ...lines.map((line) => runsWidth(line, family)))) + NODE_PAD_X * 2,
+  );
+  const headerHeight =
+    Math.max(...actorLines.map((lines) => lines.length)) * LINE_HEIGHT + NODE_PAD_Y * 2;
+  const messageRuns = spec.messages.map((message) => oneLine(labelRuns(message.children)));
+  const { centers, width: contentWidth } = placeSequence(
+    actorWidths,
+    spec.messages.map((message, index) => ({
+      from: message.from,
+      to: message.to,
+      labelWidth: Math.ceil(runsWidth(messageRuns[index]!, family)),
+    })),
+    { gap: 24, labelPad: 10, loopWidth: LOOP_WIDTH },
+  );
+
+  const margin = 4;
+  const contentHeight = headerHeight + 12 + spec.messages.length * MESSAGE_ROW + 8;
+  const width = contentWidth + margin * 2;
+  const height = contentHeight + margin * 2;
+  const svg = svgElement("svg", {
+    class: "stml-diagram-svg",
+    viewBox: `${-margin} ${-margin} ${width} ${height}`,
+    width,
+    height,
+    role: "img",
+  });
+  const arrow = arrowMarker(svg);
+
+  const lifelines = svgElement("g", { class: "stml-sequence-lifelines" });
+  const actors = svgElement("g", { class: "stml-diagram-nodes" });
+  spec.actors.forEach((actor, index) => {
+    const center = centers[index]!;
+    lifelines.append(
+      svgElement("line", {
+        x1: center,
+        x2: center,
+        y1: headerHeight,
+        y2: contentHeight,
+        class: "stml-sequence-lifeline",
+      }),
+    );
+    const boxWidth = actorWidths[index]!;
+    const group = svgElement("g", { class: "stml-diagram-node" });
+    const rect = svgElement("rect", {
+      x: center - boxWidth / 2,
+      y: 0,
+      width: boxWidth,
+      height: headerHeight,
+      rx: 8,
+    });
+    applyTone(rect, actor.tone);
+    group.append(rect);
+    actorLines[index]!.forEach((line, row) => {
+      const text = svgElement("text", {
+        x: center,
+        y: NODE_PAD_Y + row * LINE_HEIGHT + FONT_SIZE,
+        "text-anchor": "middle",
+      });
+      appendRuns(text, line);
+      group.append(text);
+    });
+    actors.append(group);
+  });
+
+  const messages = svgElement("g", { class: "stml-diagram-edges" });
+  const labels = svgElement("g", { class: "stml-sequence-labels" });
+  spec.messages.forEach((message, index) => {
+    const top = headerHeight + 12 + index * MESSAGE_ROW;
+    const lineY = top + 26;
+    const from = centers[message.from]!;
+    const to = centers[message.to]!;
+    let d: string;
+    let labelX: number;
+    let anchor: "start" | "middle";
+    if (message.from === message.to) {
+      d = roundedPath(
+        [
+          [from, lineY - 12],
+          [from + LOOP_WIDTH, lineY - 12],
+          [from + LOOP_WIDTH, lineY + 6],
+          [from + 2, lineY + 6],
+        ],
+        6,
+      );
+      labelX = from + LOOP_WIDTH + 10;
+      anchor = "start";
+    } else {
+      const toward = Math.sign(to - from);
+      d = `M ${from} ${lineY} L ${to - toward * 2} ${lineY}`;
+      labelX = (from + to) / 2;
+      anchor = "middle";
+    }
+    const path = svgElement("path", { d, class: "stml-diagram-edge", "marker-end": arrow });
+    if (message.dashed) path.setAttribute("stroke-dasharray", "5 4");
+    const tone = stmlCssColor(message.tone);
+    if (tone) path.style.stroke = tone;
+    messages.append(path);
+    const text = svgElement("text", {
+      x: labelX,
+      y: message.from === message.to ? lineY - 2 : lineY - 7,
+      "text-anchor": anchor,
+      class: "stml-sequence-label",
+    });
+    appendRuns(text, messageRuns[index]!);
+    labels.append(text);
+  });
+
+  svg.append(lifelines, messages, actors, labels);
+  figure.append(svg);
+  return figure;
+}
+
+// --- call stacks -------------------------------------------------------------------------
+
+function renderCallstack(node: StmlElement): Node {
+  const spec = readCallstack(node);
+  const root = document.createElement("div");
+  root.className = "stml-callstack";
+  const build = (frames: CallstackFrameSpec[]) => {
+    const list = document.createElement("ul");
+    list.className = "stml-callstack-list";
+    for (const frame of frames) {
+      const item = document.createElement("li");
+      item.className = "stml-callstack-frame";
+      const row = document.createElement("div");
+      row.className = "stml-callstack-row";
+      if (frame.change) {
+        const change = CALLSTACK_CHANGE_STYLE[frame.change];
+        item.dataset.change = frame.change;
+        const marker = document.createElement("span");
+        marker.className = "stml-callstack-marker";
+        marker.textContent = change.marker;
+        marker.title = change.title;
+        marker.style.color = stmlCssColor(change.tone) ?? "";
+        row.append(marker);
+      }
+      const label = document.createElement("span");
+      label.className = "stml-callstack-label";
+      const tone = stmlCssColor(frame.tone);
+      if (tone) label.style.color = tone;
+      for (const child of frame.children) label.append(renderNode(child));
+      row.append(label);
+      if (frame.at) {
+        const at = document.createElement("span");
+        at.className = "stml-callstack-at";
+        at.textContent = revealReviewHiddenText(frame.at);
+        row.append(at);
+      }
+      item.append(row);
+      if (frame.frames.length > 0) item.append(build(frame.frames));
+      list.append(item);
+    }
+    return list;
+  };
+  root.append(build(spec.frames));
+  return root;
 }
 
 /** Build the DOM for one parsed element by its role. */
@@ -416,6 +765,8 @@ function renderElement(node: StmlElement): Node {
     return fragment;
   }
   if (role === "diagram") return renderDiagram(node);
+  if (role === "sequence") return renderSequence(node);
+  if (role === "callstack") return renderCallstack(node);
   if (role === "diagram-edge") return document.createDocumentFragment();
   const element = document.createElement(ROLE_ELEMENTS[role]);
   element.className = `stml-${role}`;

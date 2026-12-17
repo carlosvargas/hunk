@@ -59,3 +59,45 @@ describe("diagrams", () => {
     expect(Math.max(...lines.map((line) => line.length))).toBeLessThanOrEqual(30);
   });
 });
+
+describe("groups, sequences, and call stacks", () => {
+  test("frames a group with its label and draws an entity's fields", () => {
+    const { lines, errors } = renderStmlToText(
+      '<diagram><group label="Data"><node id="a">Repo</node><entity id="t" label="orders"><field key="pk">id</field></entity></group><edge from="a" to="t.id"/></diagram>',
+      56,
+    );
+    expect(errors).toEqual([]);
+    const text = lines.join("\n");
+    expect(text).toContain("Data");
+    expect(text).toContain("┆");
+    expect(text).toContain("│ orders │");
+    expect(text).toContain("◆ id");
+  });
+
+  test("draws a sequence's lifelines, arrows, and self-message", () => {
+    const { lines, errors } = renderStmlToText(
+      '<sequence><actor id="a">Web</actor><actor id="b">API</actor><msg from="a" to="b">GET</msg><msg from="b" to="b">check</msg><msg from="b" to="a" style="dashed">200</msg></sequence>',
+      56,
+    );
+    expect(errors).toEqual([]);
+    const text = lines.join("\n");
+    expect(text).toContain("│ Web │");
+    expect(text).toContain("►");
+    expect(text).toContain("◄┄");
+    expect(text).toContain("╮ check");
+  });
+
+  test("indents a call stack with connectors and change markers", () => {
+    const { lines, errors } = renderStmlToText(
+      '<callstack><frame at="a.rb:1">outer<frame change="added">inner</frame><frame change="removed">gone</frame></frame></callstack>',
+      56,
+    );
+    expect(errors).toEqual([]);
+    expect(lines).toEqual(["  outer  a.rb:1", "├─ + inner", "└─ − gone"]);
+  });
+
+  test("reports a sequence child used on its own", () => {
+    const { errors } = renderStmlToText('<msg from="a" to="b">x</msg>', 40);
+    expect(errors.join("\n")).toContain("belongs inside a <sequence>");
+  });
+});
