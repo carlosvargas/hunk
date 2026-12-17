@@ -14,6 +14,7 @@
 import { isInlineStmlRole, stmlTagRole } from "../review/stml";
 import { measureTextWidth, sliceTextByWidth } from "../../lib/text";
 import { decodeStmlEntities, parseStml, type StmlElement, type StmlNode } from "./parse";
+import { diagramPorts, placeDiagram, readDiagram, type DiagramSize } from "./diagram";
 
 export interface StmlStyle {
   fg?: string;
@@ -398,6 +399,297 @@ function dedent(text: string): string {
   return lines.map((line) => line.slice(min)).join("\n");
 }
 
+// --- diagrams ---
+//
+// A <diagram> is placed by the shared layered layout (diagram.ts) in cells, then drawn on a
+// character grid: rounded boxes, and orthogonal arrows whose junctions are chosen from the
+// directions each cell connects in, so crossings and branches join cleanly.
+
+const UP = 1;
+const DOWN = 2;
+const LEFT = 4;
+const RIGHT = 8;
+
+const LINE_GLYPHS: Record<number, string> = {
+  [UP]: "│",
+  [DOWN]: "│",
+  [UP | DOWN]: "│",
+  [LEFT]: "─",
+  [RIGHT]: "─",
+  [LEFT | RIGHT]: "─",
+  [DOWN | RIGHT]: "┌",
+  [DOWN | LEFT]: "┐",
+  [UP | RIGHT]: "└",
+  [UP | LEFT]: "┘",
+  [UP | DOWN | RIGHT]: "├",
+  [UP | DOWN | LEFT]: "┤",
+  [LEFT | RIGHT | DOWN]: "┬",
+  [LEFT | RIGHT | UP]: "┴",
+  [UP | DOWN | LEFT | RIGHT]: "┼",
+};
+
+interface DiagramCell {
+  text: string;
+  style: StmlStyle;
+  /** Directions an arrow line leaves this cell in; 0 for box and label cells. */
+  bits: number;
+  dashed: boolean;
+  /** Box and label cells: arrows never draw over them. */
+  locked: boolean;
+}
+
+class DiagramGrid {
+  readonly rows: (DiagramCell | null)[][];
+
+  constructor(height: number, width: number) {
+    this.rows = Array.from({ length: height }, () => Array.from({ length: width }, () => null));
+  }
+
+  get(x: number, y: number) {
+    return this.rows[y]?.[x] ?? null;
+  }
+
+  inside(x: number, y: number) {
+    return y >= 0 && y < this.rows.length && x >= 0 && x < this.rows[0]!.length;
+  }
+
+  put(x: number, y: number, text: string, style: StmlStyle) {
+    if (this.inside(x, y)) this.rows[y]![x] = { text, style, bits: 0, dashed: false, locked: true };
+  }
+
+  /** Join two neighbouring line cells. */
+  link(ax: number, ay: number, bx: number, by: number, style: StmlStyle, dashed: boolean) {
+    const toward = bx > ax ? RIGHT : bx < ax ? LEFT : by > ay ? DOWN : UP;
+    const back = toward === RIGHT ? LEFT : toward === LEFT ? RIGHT : toward === DOWN ? UP : DOWN;
+    this.addBits(ax, ay, toward, style, dashed);
+    this.addBits(bx, by, back, style, dashed);
+  }
+
+  addBits(x: number, y: number, bits: number, style: StmlStyle, dashed: boolean) {
+    if (!this.inside(x, y)) return;
+    const cell = this.rows[y]![x];
+    if (cell?.locked) return;
+    if (cell) {
+      cell.bits |= bits;
+      cell.dashed = cell.dashed && dashed;
+    } else {
+      this.rows[y]![x] = { text: "", style, bits, dashed, locked: false };
+    }
+  }
+
+  /** Overwrite a line cell's glyph (an arrowhead) while keeping it a line cell. */
+  mark(x: number, y: number, text: string, style: StmlStyle) {
+    const cell = this.get(x, y);
+    if (cell && !cell.locked) {
+      cell.text = text;
+      cell.style = style;
+    }
+  }
+
+  /** Whether `width` cells from (x, y) are free for a label. */
+  free(x: number, y: number, width: number) {
+    for (let i = 0; i < width; i++) {
+      if (!this.inside(x + i, y) || this.get(x + i, y)) return false;
+    }
+    return true;
+  }
+
+  lines(): StmlLine[] {
+    return this.rows.map((row) => {
+      const line: StmlLine = { spans: [] };
+      for (const cell of row) {
+        if (!cell) {
+          pushSpan(line, { text: " " });
+          continue;
+        }
+        let text = cell.text;
+        if (text === "") {
+          text = LINE_GLYPHS[cell.bits] ?? "·";
+          if (cell.dashed && cell.bits === (UP | DOWN)) text = "┆";
+          if (cell.dashed && cell.bits === (LEFT | RIGHT)) text = "┄";
+        }
+        pushSpan(line, { ...cell.style, text });
+      }
+      const last = line.spans[line.spans.length - 1];
+      if (last && !last.bg && !last.fg) last.text = last.text.replace(/ +$/, "");
+      return line;
+    });
+  }
+}
+
+/** Clip one line to `width` cells, keeping its styles. */
+function clipLine(line: StmlLine, width: number): StmlLine {
+  const spans: StmlSpan[] = [];
+  let used = 0;
+  for (const span of line.spans) {
+    if (used >= width) break;
+    const fitted = sliceTextByWidth(span.text, 0, width - used).text;
+    if (fitted) spans.push({ ...span, text: fitted });
+    used += measureTextWidth(fitted);
+  }
+  return { spans };
+}
+
+function layoutDiagram(
+  el: StmlElement,
+  width: number,
+  style: StmlStyle,
+  errors: LayoutErrors,
+): StmlLine[] {
+  const spec = readDiagram(el);
+  for (const message of spec.errors) errors.add(message);
+  if (spec.nodes.length === 0) return [];
+
+  // Boxes: rounded border, one cell of padding, label wrapped to the note's width.
+  const maxInner = Math.max(4, width - 4);
+  const labels = new Map<string, StmlLine[]>();
+  const sizes = new Map<string, DiagramSize>();
+  for (const node of spec.nodes) {
+    const spans = node.children.flatMap((child) => inlineSpans(child, style));
+    const wrapped = spans.some((span) => span.text.trim() !== "")
+      ? wrapSpans(spans, maxInner)
+      : [{ spans: [{ ...style, text: node.id }] }];
+    labels.set(node.id, wrapped);
+    const inner = Math.max(1, ...wrapped.map(lineWidth));
+    sizes.set(node.id, { width: inner + 4, height: wrapped.length + 2 });
+  }
+
+  const placed = placeDiagram(
+    spec.nodes.map((node) => node.id),
+    spec.edges,
+    sizes,
+    { nodeGap: 2, layerGap: 3, waypointWidth: 1 },
+  );
+  const ports = diagramPorts(placed, 2);
+  const labelRoom = Math.max(
+    0,
+    ...spec.edges.map((edge) => measureTextWidth(edge.label ?? "") + 2),
+  );
+  const grid = new DiagramGrid(placed.height, placed.width + labelRoom);
+
+  const toneOf = new Map(spec.nodes.map((node) => [node.id, node.tone]));
+  for (const box of placed.nodes.values()) {
+    if (box.dummy) continue;
+    const borderStyle: StmlStyle = { fg: toneOf.get(box.id) ?? "note-border" };
+    const right = box.x + box.width - 1;
+    const bottom = box.y + box.height - 1;
+    grid.put(box.x, box.y, "╭", borderStyle);
+    grid.put(right, box.y, "╮", borderStyle);
+    grid.put(box.x, bottom, "╰", borderStyle);
+    grid.put(right, bottom, "╯", borderStyle);
+    for (let x = box.x + 1; x < right; x++) {
+      grid.put(x, box.y, "─", borderStyle);
+      grid.put(x, bottom, "─", borderStyle);
+    }
+    for (let y = box.y + 1; y < bottom; y++) {
+      grid.put(box.x, y, "│", borderStyle);
+      grid.put(right, y, "│", borderStyle);
+      for (let x = box.x + 1; x < right; x++) grid.put(x, y, " ", {});
+    }
+    labels.get(box.id)!.forEach((line, row) => {
+      let x = box.x + 2;
+      for (const span of line.spans) {
+        for (const ch of span.text) {
+          grid.put(x, box.y + 1 + row, ch, span);
+          x += measureTextWidth(ch);
+        }
+      }
+    });
+  }
+
+  const fanIn = new Map<string, number>();
+  const fanOut = new Map<string, number>();
+  for (const chain of placed.chains) {
+    for (let hop = 1; hop < chain.ids.length; hop++) {
+      fanOut.set(chain.ids[hop - 1]!, (fanOut.get(chain.ids[hop - 1]!) ?? 0) + 1);
+      fanIn.set(chain.ids[hop]!, (fanIn.get(chain.ids[hop]!) ?? 0) + 1);
+    }
+  }
+
+  placed.chains.forEach((chain, index) => {
+    const edge = spec.edges[index]!;
+    const lineStyle: StmlStyle = { fg: edge.tone ?? "muted" };
+    const borderStyleOf = (id: string): StmlStyle => ({ fg: toneOf.get(id) ?? "note-border" });
+    for (let hop = 1; hop < chain.ids.length; hop++) {
+      const upper = placed.nodes.get(chain.ids[hop - 1]!)!;
+      const lower = placed.nodes.get(chain.ids[hop]!)!;
+      const port = ports.get(`${index}:${hop}`)!;
+      let exitX = Math.floor(port.exit);
+      let entryX = Math.floor(port.entry);
+      // A lone arrow between boxes that overlap sideways drops straight instead of jogging.
+      const within = (box: typeof lower, at: number) =>
+        box.dummy ? at === box.x : at >= box.x + 2 && at <= box.x + box.width - 3;
+      if (exitX !== entryX && (fanIn.get(lower.id) ?? 0) <= 1 && within(lower, exitX)) {
+        entryX = exitX;
+      } else if (exitX !== entryX && (fanOut.get(upper.id) ?? 0) <= 1 && within(upper, entryX)) {
+        exitX = entryX;
+      }
+      const band = placed.layers[upper.layer]!;
+      const bus = band.top + band.height + 1;
+      const startY = upper.dummy ? upper.y : upper.y + upper.height;
+      const endY = lower.y - 1;
+      const points: [number, number][] = [
+        [exitX, startY],
+        [exitX, bus],
+        [entryX, bus],
+        [entryX, endY],
+      ];
+      for (let i = 1; i < points.length; i++) {
+        let [x, y] = points[i - 1]!;
+        const [tx, ty] = points[i]!;
+        // Bounded: a malformed placement must never hang the renderer.
+        for (let steps = 0; (x !== tx || y !== ty) && steps < 4096; steps++) {
+          const nx = x + Math.sign(tx - x);
+          const ny = x === tx ? y + Math.sign(ty - y) : y;
+          grid.link(x, y, nx, ny, lineStyle, edge.dashed);
+          x = nx;
+          y = ny;
+        }
+      }
+      grid.addBits(exitX, startY, UP, lineStyle, edge.dashed);
+      grid.addBits(entryX, endY, DOWN, lineStyle, edge.dashed);
+      if (!upper.dummy) grid.put(exitX, upper.y + upper.height - 1, "┬", borderStyleOf(upper.id));
+      const arrowDown = !chain.reversed && hop === chain.ids.length - 1;
+      const arrowUp = chain.reversed && hop === 1;
+      if (arrowDown) grid.mark(entryX, endY, "▼", lineStyle);
+      else if (!lower.dummy) grid.put(entryX, lower.y, "┴", borderStyleOf(lower.id));
+      if (arrowUp) grid.mark(exitX, startY, "▲", lineStyle);
+
+      const first = chain.reversed ? hop === chain.ids.length - 1 : hop === 1;
+      if (first && edge.label) {
+        const text = edge.label;
+        const labelWidth = measureTextWidth(text);
+        const spots: [number, number][] = [
+          [exitX + 2, band.top + band.height],
+          [Math.max(exitX, entryX) + 2, bus],
+          [entryX + 2, endY],
+        ];
+        const spot = spots.find(([x, y]) => grid.free(x, y, labelWidth));
+        if (spot) {
+          let x = spot[0];
+          for (const ch of text) {
+            grid.put(x, spot[1], ch, { fg: "muted", italic: true });
+            x += measureTextWidth(ch);
+          }
+        } else {
+          errors.add(`no room for the label "${text}" on ${edge.from} → ${edge.to}`);
+        }
+      }
+    }
+  });
+
+  const drawn = grid.lines();
+  const drawnWidth = Math.max(0, ...drawn.map(lineWidth));
+  if (drawnWidth > width) {
+    errors.add(`<diagram> is ${drawnWidth} cells wide and the note ${width}; clipped`);
+    return drawn.map((line) => clipLine(line, width));
+  }
+  const offset = Math.floor((width - drawnWidth) / 2);
+  return offset > 0
+    ? drawn.map((line) => ({ spans: [{ text: " ".repeat(offset) }, ...line.spans] }))
+    : drawn;
+}
+
 // --- block layout ---
 
 function borderChars(styleAttr: string | undefined, fallback: keyof typeof BORDER_STYLES) {
@@ -726,6 +1018,25 @@ function layoutBlock(
         paddingY: 0,
       });
     }
+
+    case "diagram":
+      return layoutDiagram(el, width, style, errors);
+
+    case "diagram-node":
+      errors.add("<node> belongs inside a <diagram>; drawn as a box");
+      return frameLines(layoutBlockNodes(el.children, Math.max(1, width - 4), style, errors), {
+        width,
+        border: true,
+        chars: BORDER_STYLES.rounded!,
+        borderColor: el.attrs.tone ?? "note-border",
+        titleColor: "heading",
+        paddingX: 1,
+        paddingY: 0,
+      });
+
+    case "diagram-edge":
+      errors.add("<edge> belongs inside a <diagram>; dropped");
+      return [];
 
     default: {
       errors.add(`unknown tag <${tag}>`);

@@ -555,6 +555,8 @@ describe("shared review primitives seam", () => {
         ...WEB_SHARED_PRESENTATION_MODULES,
         ...WEB_SHARED_COMMAND_MODULES,
         join(SRC_ROOT, "core", "stml", "parse.ts"),
+        // Pure diagram placement shared with the terminal, so both draw the same layout.
+        join(SRC_ROOT, "core", "stml", "diagram.ts"),
         // The import-free extension contract, for the structural key event chords match.
         EXTENSION_API_TYPES_PATH,
       ]),

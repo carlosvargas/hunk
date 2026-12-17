@@ -3060,3 +3060,51 @@ body {
     display: none;
   }
 }
+
+/* STML diagrams: SVG drawn from the shared layered layout (core/stml/diagram.ts). */
+.stml-diagram {
+  margin: 8px 0;
+  overflow-x: auto;
+}
+
+.stml-diagram-svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  font: 13px var(--ui-font);
+}
+
+.stml-diagram-node rect {
+  fill: var(--hunk-panel-alt);
+  stroke: var(--hunk-border);
+  stroke-width: 1.25;
+}
+
+.stml-diagram-node text {
+  fill: var(--hunk-text);
+}
+
+.stml-diagram-dim {
+  fill: var(--hunk-muted);
+}
+
+.stml-diagram-edge {
+  fill: none;
+  stroke: var(--hunk-muted);
+  stroke-width: 1.5;
+}
+
+.stml-diagram-arrowhead {
+  fill: var(--hunk-muted);
+}
+
+.stml-diagram-edge-label {
+  fill: var(--hunk-muted);
+  font-size: 12px;
+  font-style: italic;
+  paint-order: stroke;
+  stroke: var(--hunk-panel);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}

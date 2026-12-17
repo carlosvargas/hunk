@@ -38,7 +38,12 @@ export type StmlBlockRole =
   | "list"
   | "ordered-list"
   | "list-item"
-  | "code";
+  | "code"
+  // A node-and-edge diagram, laid out by Hunk (`core/stml/diagram.ts`) rather than drawn by
+  // the agent: the agent names boxes and the arrows between them, each surface draws them.
+  | "diagram"
+  | "diagram-node"
+  | "diagram-edge";
 
 export type StmlTagRole = StmlInlineRole | StmlBlockRole;
 
@@ -88,6 +93,10 @@ const TAG_ROLES: Readonly<Record<string, StmlTagRole>> = {
   li: "list-item",
   code: "code",
   pre: "code",
+  diagram: "diagram",
+  flow: "diagram",
+  node: "diagram-node",
+  edge: "diagram-edge",
 };
 
 const INLINE_ROLES: ReadonlySet<StmlTagRole> = new Set<StmlInlineRole>([
@@ -108,6 +117,7 @@ const VOID_ROLES: ReadonlySet<StmlTagRole> = new Set<StmlTagRole>([
   "line-break",
   "divider",
   "spacer",
+  "diagram-edge",
 ]);
 
 // Roles whose inner text is taken verbatim — no nested tags, whitespace preserved.

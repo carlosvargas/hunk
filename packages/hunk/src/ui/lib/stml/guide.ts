@@ -125,6 +125,25 @@ const value = compute();
 </code>
 \`\`\`
 
+Diagram (nodes and arrows; Hunk lays them out — box art in the terminal,
+SVG in the browser review). Name boxes and edges, never positions:
+
+\`\`\`stml
+<diagram>
+  <node id="req">Request</node>
+  <node id="check">Eligible?<br/><dim>active order</dim></node>
+  <node id="flag" tone="accent">Experiment<br/><b>exposure</b></node>
+  <node id="skip" tone="muted">No offer</node>
+  <edge from="req" to="check"/>
+  <edge from="check" to="flag" label="yes"/>
+  <edge from="check" to="skip" label="no"/>
+</diagram>
+\`\`\`
+
+\`tone\` colors a box or edge; \`style="dashed"\` dashes an edge; an edge that
+points back up is drawn with its arrow at the top. Keep diagrams small (a few
+boxes per layer): a terminal note clips what doesn't fit and reports it.
+
 Keyboard token:
 
 \`\`\`stml

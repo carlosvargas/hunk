@@ -33,3 +33,29 @@ describe("renderStmlToAnsi", () => {
     expect(lines[0]).toBe("plain");
   });
 });
+
+describe("diagrams", () => {
+  test("draws boxes and an arrow between them", () => {
+    const { lines, errors } = renderStmlToText(
+      '<diagram><node id="a">Alpha</node><node id="b">Beta</node><edge from="a" to="b" label="go"/></diagram>',
+      40,
+    );
+    expect(errors).toEqual([]);
+    const text = lines.join("\n");
+    expect(text).toContain("│ Alpha │");
+    expect(text).toContain("│ Beta │");
+    expect(text).toContain("▼");
+    expect(text).toContain("go");
+  });
+
+  test("clips a diagram wider than the note and says so", () => {
+    const wide = Array.from(
+      { length: 6 },
+      (_, i) => `<node id="n${i}">node number ${i}</node>`,
+    ).join("");
+    const edges = Array.from({ length: 5 }, (_, i) => `<edge from="n0" to="n${i + 1}"/>`).join("");
+    const { lines, errors } = renderStmlToText(`<diagram>${wide}${edges}</diagram>`, 30);
+    expect(errors.some((error) => error.includes("clipped"))).toBe(true);
+    expect(Math.max(...lines.map((line) => line.length))).toBeLessThanOrEqual(30);
+  });
+});
