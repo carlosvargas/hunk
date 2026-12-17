@@ -11,6 +11,16 @@
 //   </sequence>
 
 import { stmlTagRole } from "../review/stml";
+import { explicitIds, freeId } from "./diagram";
+import {
+  blockNote,
+  clampInline,
+  clampNote,
+  clampText,
+  MAX_LABEL_CHARS,
+  MAX_SHORT_LABEL_CHARS,
+  textNode,
+} from "./label";
 import type { StmlElement, StmlNode } from "./parse";
 
 /** Most actors one sequence may hold. */
@@ -41,7 +51,7 @@ export interface SequenceSpec {
   errors: string[];
 }
 
-const ID_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
+const ID_PATTERN = /^[\p{L}\p{N}_.:-]{1,64}$/u;
 
 /** Read a <sequence> element's <actor> and <msg> children into a spec. */
 export function readSequence(el: StmlElement): SequenceSpec {
@@ -49,6 +59,17 @@ export function readSequence(el: StmlElement): SequenceSpec {
   const actors: SequenceActorSpec[] = [];
   const index = new Map<string, number>();
   const messageElements: StmlElement[] = [];
+  const written = explicitIds(el.children, ["sequence-actor"]);
+
+  /** Cut a label to `max` characters, noting that it was cut. */
+  const clampLabel = (label: StmlNode[], max: number, owner: string) => {
+    const flat = blockNote(owner, label);
+    if (flat) errors.push(flat);
+    const clamped = clampInline(label, max);
+    const note = clampNote(owner, max, clamped);
+    if (note) errors.push(note);
+    return clamped.nodes;
+  };
 
   for (const child of el.children) {
     if (child.type === "text") {
@@ -61,9 +82,15 @@ export function readSequence(el: StmlElement): SequenceSpec {
         errors.push(`<sequence> holds at most ${MAX_SEQUENCE_ACTORS} actors; the rest are dropped`);
         continue;
       }
-      const id = child.attrs.id?.trim() || `actor-${actors.length + 1}`;
-      if (!ID_PATTERN.test(id) || index.has(id)) {
-        errors.push(`<actor id="${id.slice(0, 20)}"> is unusable or appears twice; dropped`);
+      const id = child.attrs.id?.trim() || freeId("actor", actors.length + 1, written);
+      if (!ID_PATTERN.test(id)) {
+        errors.push(
+          `<actor id="${clampText(id, 20).text}"> has an unusable id; use letters, digits, - _ . :`,
+        );
+        continue;
+      }
+      if (index.has(id)) {
+        errors.push(`<actor id="${id}"> appears twice; the second is dropped`);
         continue;
       }
       index.set(id, actors.length);
@@ -71,7 +98,11 @@ export function readSequence(el: StmlElement): SequenceSpec {
       actors.push({
         id,
         tone: child.attrs.tone ?? child.attrs.color,
-        children: label ? [{ type: "text", value: label }] : child.children,
+        children: clampLabel(
+          label ? [textNode(label)] : child.children,
+          MAX_LABEL_CHARS,
+          `<actor id="${id}">`,
+        ),
       });
       continue;
     }
@@ -88,8 +119,10 @@ export function readSequence(el: StmlElement): SequenceSpec {
     const toId = child.attrs.to?.trim() ?? "";
     const from = index.get(fromId);
     const to = index.get(toId);
+    // Refs are echoed in notes, so a runaway one is cut there too.
+    const name = `<msg from="${clampText(fromId, 40).text}" to="${clampText(toId, 40).text}">`;
     if (from === undefined || to === undefined) {
-      errors.push(`<msg from="${fromId}" to="${toId}"> names an actor that isn't in the sequence`);
+      errors.push(`${name} names an actor that isn't in the sequence`);
       continue;
     }
     if (messages.length >= MAX_SEQUENCE_MESSAGES) {
@@ -103,7 +136,7 @@ export function readSequence(el: StmlElement): SequenceSpec {
     messages.push({
       from,
       to,
-      children: label ? [{ type: "text", value: label }] : child.children,
+      children: clampLabel(label ? [textNode(label)] : child.children, MAX_SHORT_LABEL_CHARS, name),
       dashed: style === "dashed" || style === "dotted" || "dashed" in child.attrs,
       tone: child.attrs.tone ?? child.attrs.color,
     });

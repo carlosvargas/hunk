@@ -110,6 +110,60 @@ test("renders sidecar notes, STML markup, and the session title", async ({ page 
   ).toHaveText("2 notes");
 });
 
+/** Agent context with one STML note holding a diagram, a sequence, and a call stack. */
+const FIGURE_CONTEXT: TestWebReviewOptions["context"] = {
+  "src/app/main.ts": {
+    annotations: [
+      {
+        newRange: [45, 47],
+        summary: "Checkout flow.",
+        markup: [
+          '<diagram><node id="cart">Cart</node><node id="pay" tone="accent">Checkout &amp; pay</node>',
+          '<node id="queue"> <br/> </node><edge from="pay" to="queue"/>',
+          '<edge from="cart" to="pay" label="submit" tone="success"/></diagram>',
+          '<sequence><actor id="web">Browser</actor><actor id="api">Rails</actor>',
+          '<actor id="db"> </actor><msg from="web" to="api">POST /pay</msg>',
+          '<msg from="api" to="db">SELECT</msg></sequence>',
+          '<callstack><frame at="pay.rb:3">Pay#create<frame change="added">Offer.for &amp; co</frame>',
+          '<frame>Render <diagram><node id="inner">Inner</node></diagram></frame>',
+          "</frame></callstack>",
+        ].join(""),
+      },
+    ],
+  },
+};
+
+test("draws STML diagrams, sequences, and call stacks", async ({ page }) => {
+  await openTestReview(page, { args: ["--experimental"], context: FIGURE_CONTEXT });
+
+  // The markup replaces the summary in the card, so find the card by its figure.
+  const card = page.locator(".note-card", { has: page.locator("figure.stml-diagram") });
+  const diagram = card.locator('svg[aria-label^="Diagram"]');
+  await expect(diagram).toHaveAttribute("aria-label", "Diagram: Cart, Checkout & pay, queue");
+  await expect(diagram.locator("g.stml-diagram-node")).toHaveCount(3);
+  // A box whose label is only spaces and breaks shows its id, as in the terminal.
+  await expect(diagram.locator("g.stml-diagram-node", { hasText: "queue" })).toHaveCount(1);
+  await expect(diagram.locator(".stml-diagram-edge")).toHaveCount(2);
+  await expect(diagram.locator(".stml-diagram-edge-label")).toHaveText("submit");
+  // A toned arrow gets an arrowhead of its own color, by a marker id unique to the page.
+  const markers = await page.locator("marker").evaluateAll((all) => all.map((m) => m.id));
+  expect(new Set(markers).size).toBe(markers.length);
+
+  const sequence = card.locator('svg[aria-label^="Sequence"]');
+  await expect(sequence).toHaveAttribute("aria-label", "Sequence: Browser, Rails, db");
+  await expect(sequence.locator(".stml-sequence-label")).toHaveText(["POST /pay", "SELECT"]);
+  await expect(sequence.getByText("db", { exact: true })).toHaveCount(1);
+
+  const added = card.locator('.stml-callstack-frame[data-change="added"]');
+  await expect(added.locator(".stml-callstack-label")).toHaveText("Offer.for & co");
+  await expect(added.locator(".stml-callstack-marker")).toHaveText("+");
+  await expect(card.locator(".stml-callstack-at")).toHaveText("pay.rb:3");
+  // A figure in a frame's label is only text there, as in the terminal.
+  const render = card.locator(".stml-callstack-label", { hasText: "Render" });
+  await expect(render).toHaveText("Render Inner");
+  await expect(render.locator("svg, figure")).toHaveCount(0);
+});
+
 test("shows live comments as an agent adds, replies to, removes, and clears them", async ({
   page,
 }) => {

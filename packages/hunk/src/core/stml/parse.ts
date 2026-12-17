@@ -4,7 +4,7 @@
 // never throws — malformed input degrades to a best-effort tree plus a list of
 // human-readable `errors`, so a sloppy note still renders something useful.
 
-import { isRawTextStmlTag, isVoidStmlTag } from "../review/stml";
+import { isRawTextStmlTag, isVoidStmlTag, stmlTagRole } from "../review/stml";
 import { utf8ByteLength } from "../review/validation";
 import { sanitizeTerminalText } from "../../lib/terminalText";
 
@@ -180,7 +180,8 @@ export function parseStml(input: string, options: StmlParseOptions = {}): StmlPa
       // closers rather than discarding the whole tree.
       const idx = findOpen(stack, name);
       if (idx === -1) {
-        addError(`stray closing tag </${name}>`);
+        // `<edge …></edge>` closes an arrow, which holds nothing: harmless, so not noted.
+        if (stmlTagRole(name) !== "diagram-edge") addError(`stray closing tag </${name}>`);
       } else {
         if (idx !== stack.length - 1) {
           addError(`closing </${name}> implicitly closed ${stack.length - 1 - idx} tag(s)`);

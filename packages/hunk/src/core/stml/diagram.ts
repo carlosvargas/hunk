@@ -23,7 +23,17 @@
 // fields an edge may name as `entity.field`.
 
 import { stmlTagRole } from "../review/stml";
-import type { StmlElement, StmlNode } from "./parse";
+import {
+  blockNote,
+  clampInline,
+  clampNote,
+  clampText,
+  MAX_LABEL_CHARS,
+  MAX_SHORT_LABEL_CHARS,
+  textNode,
+  withoutLayoutWhitespace,
+} from "./label";
+import { decodeStmlEntities, type StmlElement, type StmlNode } from "./parse";
 
 /** Most boxes one diagram may hold; beyond this a note is the wrong place. */
 export const MAX_DIAGRAM_NODES = 40;
@@ -37,6 +47,7 @@ export const MAX_DIAGRAM_NESTING = 3;
 export const MAX_ENTITY_FIELDS = 16;
 
 export interface DiagramFieldSpec {
+  /** What an edge names it by, as `entity.id`; empty when the row's name can't be one. */
   id: string;
   /** `pk` for a primary key, `fk` for a foreign key. */
   key?: "pk" | "fk";
@@ -82,8 +93,35 @@ export interface DiagramSpec {
   errors: string[];
 }
 
-const ID_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
-const FIELD_ID_PATTERN = /^[A-Za-z0-9_:-]{1,64}$/;
+const ID_PATTERN = /^[\p{L}\p{N}_.:-]{1,64}$/u;
+const FIELD_ID_PATTERN = /^[\p{L}\p{N}_:-]{1,64}$/u;
+
+/** Every `id` written on an element of one of `roles` anywhere under `nodes`. */
+export function explicitIds(nodes: StmlNode[], roles: readonly string[]): Set<string> {
+  const ids = new Set<string>();
+  const visit = (list: StmlNode[]) => {
+    for (const node of list) {
+      if (node.type !== "element") continue;
+      const id = node.attrs.id?.trim();
+      if (id && roles.includes(stmlTagRole(node.tag) ?? "")) ids.add(id);
+      visit(node.children);
+    }
+  };
+  visit(nodes);
+  return ids;
+}
+
+/**
+ * The first `prefix-N` from `start` up that no element claims, recorded in `taken` so the next
+ * generated id can't take it either.
+ */
+export function freeId(prefix: string, start: number, taken: Set<string>): string {
+  let n = start;
+  while (taken.has(`${prefix}-${n}`)) n++;
+  const id = `${prefix}-${n}`;
+  taken.add(id);
+  return id;
+}
 
 /** Plain text of an inline subtree, for deriving ids and labels. */
 function plainText(nodes: StmlNode[]): string {
@@ -99,40 +137,71 @@ export function readDiagram(el: StmlElement): DiagramSpec {
   const clusters: DiagramClusterSpec[] = [];
   const edgeElements: StmlElement[] = [];
   const ids = new Set<string>();
+  const written = explicitIds(el.children, ["diagram-node", "diagram-entity"]);
+
+  /** Cut an inline label to `max` characters, noting once per owner that it was cut. */
+  const clampLabel = (label: StmlNode[], max: number, owner: string) => {
+    const flat = blockNote(owner, label);
+    if (flat) errors.push(flat);
+    const clamped = clampInline(label, max);
+    const note = clampNote(owner, max, clamped);
+    if (note) errors.push(note);
+    return clamped.nodes;
+  };
+  /** Cut a plain-text label the same way. */
+  const clampPlain = (text: string, max: number, owner: string) => {
+    const clamped = clampText(text, max);
+    if (clamped.clipped) errors.push(`${owner} has a label over ${max} characters; cut short`);
+    return clamped.text;
+  };
 
   const readFields = (entity: StmlElement, id: string) => {
     const fields: DiagramFieldSpec[] = [];
-    const title: StmlNode[] = [];
+    const isField = (node: StmlNode) =>
+      node.type === "element" && stmlTagRole(node.tag) === "diagram-field";
     for (const child of entity.children) {
-      if (child.type === "element" && stmlTagRole(child.tag) === "diagram-field") {
+      if (child.type === "element" && isField(child)) {
         if (fields.length >= MAX_ENTITY_FIELDS) {
           errors.push(`<entity id="${id}"> lists at most ${MAX_ENTITY_FIELDS} fields`);
           break;
         }
-        const named = child.attrs.id ?? child.attrs.name ?? plainText(child.children).trim();
-        const fieldId = named.split(/\s+/)[0] ?? "";
-        if (!FIELD_ID_PATTERN.test(fieldId)) {
-          errors.push(`a field of <entity id="${id}"> has no usable name; dropped`);
+        const written = child.attrs.id ?? child.attrs.name;
+        const shown = plainText(child.children).trim();
+        // A row of only spaces or invisible characters shows nothing.
+        const empty = decodeStmlEntities(shown).replace(/[\p{Cf}\p{Z}\p{M}\p{DI}\s]/gu, "") === "";
+        const named = (written ?? shown).split(/\s+/)[0] ?? "";
+        // A row whose name can't be an edge target (`@timestamp`, `email?`) still shows; only an
+        // arrow to it is refused. A row with nothing to show is dropped.
+        const fieldId = FIELD_ID_PATTERN.test(named) ? named : "";
+        if (fieldId === "" && empty) {
+          errors.push(`a field of <entity id="${id}"> is empty; dropped`);
           continue;
+        }
+        if (fieldId === "" && written !== undefined) {
+          errors.push(
+            `a field of <entity id="${id}"> has an unusable id; use letters, digits, _ : -`,
+          );
         }
         const key = child.attrs.key?.trim().toLowerCase();
         fields.push({
           id: fieldId,
           key: key === "pk" || key === "fk" ? key : undefined,
-          children: child.children,
+          children: clampLabel(
+            child.children,
+            MAX_SHORT_LABEL_CHARS,
+            `a field of <entity id="${id}">`,
+          ),
         });
-      } else {
-        title.push(child);
       }
     }
-    return { fields, title };
+    return { fields, title: withoutLayoutWhitespace(entity.children, isField) };
   };
 
   const walk = (children: StmlNode[], cluster: number | undefined, depth: number) => {
     for (const child of children) {
       if (child.type === "text") {
         if (child.value.trim() !== "")
-          errors.push("<diagram> ignores bare text; put it in a <node>");
+          errors.push('<diagram> ignores bare text; put it in a <node>, or an arrow\'s label="…"');
         continue;
       }
       const role = stmlTagRole(child.tag);
@@ -141,10 +210,10 @@ export function readDiagram(el: StmlElement): DiagramSpec {
           errors.push(`<diagram> holds at most ${MAX_DIAGRAM_NODES} nodes; the rest are dropped`);
           continue;
         }
-        const id = child.attrs.id?.trim() || `node-${nodes.length + 1}`;
+        const id = child.attrs.id?.trim() || freeId("node", nodes.length + 1, written);
         if (!ID_PATTERN.test(id)) {
           errors.push(
-            `<${child.tag} id="${id.slice(0, 20)}"> has an unusable id; use letters, digits, - _ . :`,
+            `<${child.tag} id="${clampText(id, 20).text}"> has an unusable id; use letters, digits, - _ . :`,
           );
           continue;
         }
@@ -158,13 +227,26 @@ export function readDiagram(el: StmlElement): DiagramSpec {
           const { fields, title } = readFields(child, id);
           const label = child.attrs.label ?? child.attrs.name;
           const titleNodes: StmlNode[] = label
-            ? [{ type: "text", value: label }]
+            ? [textNode(label)]
             : plainText(title).trim() !== ""
               ? title
               : [{ type: "text", value: id }];
-          nodes.push({ id, tone, children: titleNodes, fields, cluster });
+          const owner = `<entity id="${id}">`;
+          nodes.push({
+            id,
+            tone,
+            children: clampLabel(titleNodes, MAX_LABEL_CHARS, owner),
+            fields,
+            cluster,
+          });
         } else {
-          nodes.push({ id, tone, children: child.children, cluster });
+          const owner = `<node id="${id}">`;
+          nodes.push({
+            id,
+            tone,
+            children: clampLabel(child.children, MAX_LABEL_CHARS, owner),
+            cluster,
+          });
         }
         continue;
       }
@@ -187,8 +269,9 @@ export function readDiagram(el: StmlElement): DiagramSpec {
           lane = false;
         }
         const index = clusters.length;
+        const label = (child.attrs.label ?? child.attrs.title ?? child.attrs.name ?? "").trim();
         clusters.push({
-          label: (child.attrs.label ?? child.attrs.title ?? child.attrs.name ?? "").trim(),
+          label: clampPlain(label, MAX_SHORT_LABEL_CHARS, `<${child.tag}>`),
           tone: child.attrs.tone ?? child.attrs.color,
           lane,
           parent: cluster,
@@ -214,7 +297,7 @@ export function readDiagram(el: StmlElement): DiagramSpec {
     if (dot <= 0) return undefined;
     const node = byId.get(ref.slice(0, dot));
     const field = ref.slice(dot + 1);
-    return node?.fields?.some((candidate) => candidate.id === field)
+    return field !== "" && node?.fields?.some((candidate) => candidate.id === field)
       ? { node: node.id, field }
       : undefined;
   };
@@ -225,12 +308,28 @@ export function readDiagram(el: StmlElement): DiagramSpec {
     const toRef = child.attrs.to?.trim() ?? "";
     const from = resolve(fromRef);
     const to = resolve(toRef);
+    // Refs are echoed in notes, so a runaway one is cut there too.
+    const edgeName = `<edge from="${clampText(fromRef, 40).text}" to="${clampText(toRef, 40).text}">`;
     if (!from || !to) {
-      errors.push(`<edge from="${fromRef}" to="${toRef}"> names a node that isn't in the diagram`);
+      // Each end that doesn't resolve says why: a dotted ref to an entity that's there names a
+      // field it has no reachable id for; anything else names a node that isn't there.
+      for (const ref of [!from ? fromRef : undefined, !to ? toRef : undefined]) {
+        if (ref === undefined) continue;
+        const entity = byId.get(ref.slice(0, Math.max(0, ref.lastIndexOf("."))));
+        errors.push(
+          entity?.fields
+            ? `${edgeName} names a field <entity id="${entity.id}"> has no id for; check the name, or give the field an id`
+            : `${edgeName} names a node that isn't in the diagram`,
+        );
+      }
       continue;
     }
     if (from.node === to.node) {
-      errors.push(`<edge from="${fromRef}" to="${toRef}"> loops to itself; dropped`);
+      errors.push(
+        from.field || to.field
+          ? `${edgeName} joins an entity to itself; self-references aren't drawn yet`
+          : `${edgeName} loops to itself; dropped`,
+      );
       continue;
     }
     if (edges.length >= MAX_DIAGRAM_EDGES) {
@@ -243,7 +342,8 @@ export function readDiagram(el: StmlElement): DiagramSpec {
     edges.push({
       from: from.node,
       to: to.node,
-      label: child.attrs.label?.trim() || fieldLabel,
+      label:
+        clampPlain(child.attrs.label?.trim() ?? "", MAX_SHORT_LABEL_CHARS, edgeName) || fieldLabel,
       dashed: style === "dashed" || style === "dotted" || "dashed" in child.attrs,
       tone: child.attrs.tone ?? child.attrs.color,
       ...(from.field ? { fromField: from.field } : {}),
@@ -729,7 +829,178 @@ export function diagramPorts(
   };
   spread(exits, "exit");
   spread(entries, "entry");
+
+  // A lone arrow between boxes that overlap sideways drops straight instead of jogging.
+  const within = (box: PlacedDiagramNode, at: number) =>
+    box.dummy
+      ? at === box.x + box.width / 2
+      : at >= box.x + inset && at < box.x + box.width - inset;
+  placed.chains.forEach((chain, index) => {
+    for (let i = 1; i < chain.ids.length; i++) {
+      const upper = placed.nodes.get(chain.ids[i - 1]!)!;
+      const lower = placed.nodes.get(chain.ids[i]!)!;
+      const port = ports.get(`${index}:${i}`)!;
+      if (port.exit === port.entry) continue;
+      if (entries.get(lower.id)!.length <= 1 && within(lower, port.exit)) port.entry = port.exit;
+      else if (exits.get(upper.id)!.length <= 1 && within(upper, port.entry))
+        port.exit = port.entry;
+    }
+  });
   return ports;
+}
+
+interface BusSegment {
+  key: string;
+  upper: string;
+  lower: string;
+  /** The arrow points up: its head is at the upper end. */
+  reversed: boolean;
+  exit: number;
+  entry: number;
+  left: number;
+  right: number;
+}
+
+/**
+ * Give each arrow its own row in the gap below a layer wherever its sideways run would merge
+ * with an unrelated arrow's, growing that gap, and everything under it, by `rowGap` per extra
+ * row. Arrows that share a box and point the same way may share a row (a fan-in or fan-out reads
+ * as one); a run never
+ * shares a row with an overlapping unrelated run, and an arrow's drop never runs along another
+ * arrow's drop in the same column. Positions closer than `tolerance` (after `snap`, which maps a
+ * port to where it is drawn) count as the same column. Returns each hop's row (0 is the first) by its `${edge}:${hop}`
+ * key; `placed` is updated in place.
+ */
+export function spreadBusRows(
+  placed: PlacedDiagram,
+  ports: ReadonlyMap<string, { exit: number; entry: number }>,
+  rowGap: number,
+  tolerance: number,
+  snap: (x: number) => number = (x) => x,
+): Map<string, number> {
+  const gaps = new Map<number, BusSegment[]>();
+  placed.chains.forEach((chain, index) => {
+    for (let hop = 1; hop < chain.ids.length; hop++) {
+      const upper = placed.nodes.get(chain.ids[hop - 1]!)!;
+      const key = `${index}:${hop}`;
+      const port = ports.get(key)!;
+      const exit = snap(port.exit);
+      const entry = snap(port.entry);
+      const segment: BusSegment = {
+        key,
+        upper: upper.id,
+        lower: chain.ids[hop]!,
+        reversed: chain.reversed,
+        exit,
+        entry,
+        left: Math.min(exit, entry),
+        right: Math.max(exit, entry),
+      };
+      (gaps.get(upper.layer) ?? gaps.set(upper.layer, []).get(upper.layer)!).push(segment);
+    }
+  });
+
+  const near = (a: number, b: number) => Math.abs(a - b) < tolerance;
+  // Arrows that leave or reach one box the same way read as one fan; opposite ways, they don't.
+  const related = (a: BusSegment, b: BusSegment) =>
+    a.reversed === b.reversed && (a.upper === b.upper || a.lower === b.lower);
+  const overlaps = (a: BusSegment, b: BusSegment) =>
+    a.left - tolerance < b.right && b.left - tolerance < a.right;
+  /** Whether `segment` on row `row` would cross `other`'s rise or drop on row `otherRow`. */
+  const crosses = (segment: BusSegment, row: number, other: BusSegment, otherRow: number) => {
+    if (row === otherRow || related(segment, other)) return false;
+    // The higher run's drop to its lower box passes the lower run's row, and the lower run's
+    // rise from its upper box passes the higher one's: the two mustn't share a column there.
+    return row < otherRow ? near(segment.entry, other.exit) : near(segment.exit, other.entry);
+  };
+  /**
+   * How many runs `segment` would wrongly join on `row`: runs that touch on one row draw as one
+   * line, so every run in the line it joins must belong to one fan with it and with each other,
+   * or a chain of fans (A→B, A→C, D→C) reads as arrows that don't exist (D→B).
+   */
+  const merges = (segment: BusSegment, row: number, onRow: BusSegment[]) => {
+    const line = new Set<BusSegment>();
+    const reach = [segment];
+    while (reach.length > 0) {
+      const next = reach.pop()!;
+      for (const other of onRow) {
+        if (!line.has(other) && overlaps(next, other)) {
+          line.add(other);
+          reach.push(other);
+        }
+      }
+    }
+    const members = [...line];
+    let count = members.filter((other) => !related(segment, other)).length;
+    if (count === 0) {
+      // Joining may bridge two lines that were apart: those must be one fan too.
+      for (let i = 0; i < members.length; i++) {
+        for (let j = i + 1; j < members.length; j++) {
+          if (!related(members[i]!, members[j]!)) count++;
+        }
+      }
+    }
+    return count;
+  };
+
+  const rows = new Map<string, number>();
+  const extraBelow = new Map<number, number>();
+  for (const [layer, segments] of gaps) {
+    const assigned: { segment: BusSegment; row: number }[] = [];
+    // A run whose rise shares a column with another's drop has to sit above it (the rise ends
+    // where the drop begins), so runs go in that order, leftmost first among the free ones.
+    const above = (a: BusSegment, b: BusSegment) =>
+      !related(a, b) && near(a.exit, b.entry) && !near(a.entry, b.exit);
+    const pending = [...segments].sort((a, b) => a.left - b.left || a.right - b.right);
+    while (pending.length > 0) {
+      const free = pending.findIndex(
+        (segment) => !pending.some((other) => other !== segment && above(other, segment)),
+      );
+      const segment = pending.splice(Math.max(0, free), 1)[0]!;
+      const floor = Math.max(
+        0,
+        ...assigned.filter((item) => above(item.segment, segment)).map((item) => item.row + 1),
+      );
+      // The first row from there that clashes with nothing; when no row can (two drops share a
+      // column both ways), the search stops one past the rows in use and takes the least clashing.
+      const last = Math.max(floor, ...assigned.map((item) => item.row + 1));
+      let best = floor;
+      let fewest = Infinity;
+      for (let row = floor; row <= last && fewest > 0; row++) {
+        const onRow = assigned.filter((item) => item.row === row).map((item) => item.segment);
+        const count =
+          merges(segment, row, onRow) +
+          assigned.filter((other) => crosses(segment, row, other.segment, other.row)).length;
+        if (count < fewest) {
+          fewest = count;
+          best = row;
+        }
+      }
+      assigned.push({ segment, row: best });
+      rows.set(segment.key, best);
+    }
+    const count = Math.max(0, ...assigned.map((item) => item.row)) + 1;
+    if (count > 1) extraBelow.set(layer, (count - 1) * rowGap);
+  }
+
+  // Grow the gaps bottom up, so each shift sees the bands above it as placed.
+  const layersWithExtra = [...extraBelow.keys()].sort((a, b) => b - a);
+  for (const layer of layersWithExtra) {
+    const extra = extraBelow.get(layer)!;
+    const gapTop = placed.layers[layer]!.bus;
+    for (const node of placed.nodes.values()) if (node.layer > layer) node.y += extra;
+    placed.layers.forEach((band, index) => {
+      if (index <= layer) return;
+      band.top += extra;
+      band.bus += extra;
+    });
+    for (const frame of placed.clusters) {
+      if (frame.y > gapTop) frame.y += extra;
+      else if (frame.y + frame.height > gapTop) frame.height += extra;
+    }
+    placed.height += extra;
+  }
+  return rows;
 }
 
 /** The cluster input `placeDiagram` takes, from a spec and each group's label width. */

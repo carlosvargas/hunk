@@ -12,11 +12,12 @@
 // measurement never needs a theme.
 
 import { isInlineStmlRole, stmlTagRole } from "../review/stml";
-import { measureTextWidth, sliceTextByWidth } from "../../lib/text";
+import { measureTextWidth, sliceTextByWidth, textClusters } from "../../lib/text";
 import { decodeStmlEntities, parseStml, type StmlElement, type StmlNode } from "./parse";
 import {
   diagramGrouping,
   diagramPorts,
+  spreadBusRows,
   placeDiagram,
   readDiagram,
   type DiagramSize,
@@ -200,6 +201,8 @@ class LayoutErrors {
   readonly messages: string[] = [];
 
   add(message: string) {
+    // A repeated note says nothing new and would eat the budget for the others.
+    if (this.messages.includes(message)) return;
     if (this.messages.length < MAX_LAYOUT_ERRORS) {
       this.messages.push(message);
     } else if (this.messages.length === MAX_LAYOUT_ERRORS) {
@@ -232,6 +235,113 @@ function inlineSpans(node: StmlNode, style: StmlStyle): StmlSpan[] {
   if (padded) {
     out.push({ ...next, text: " " });
   }
+  return out;
+}
+
+/**
+ * Whether spans draw anything: spaces, breaks, and zero-width characters (which the grid drops)
+ * don't, so a label of only those falls back to its id.
+ */
+function shows(spans: StmlSpan[]): boolean {
+  return spans.some((span) => measureTextWidth(span.text.trim()) > 0);
+}
+
+/** A label's lines without blank ones at either end, as the browser draws it. */
+function trimBlankLines(lines: StmlLine[]): StmlLine[] {
+  const blank = (line: StmlLine) => lineWidth(line) === 0;
+  let start = 0;
+  let end = lines.length;
+  while (start < end && blank(lines[start]!)) start++;
+  while (end > start && blank(lines[end - 1]!)) end--;
+  return lines.slice(start, end);
+}
+
+/** Roles Hunk draws as figures: they need a block of their own, never a run of text. */
+const FIGURE_ROLES: ReadonlySet<string> = new Set(["diagram", "sequence", "callstack"]);
+
+/** Whether an element is a figure. */
+function isFigure(node: StmlElement): boolean {
+  return FIGURE_ROLES.has(stmlTagRole(node.tag) ?? "");
+}
+
+/** The note for a figure that inline text still holds after lifting, drawn as its text. */
+const FLATTENED_FIGURE = "a figure inside a block inside inline text is drawn as text; move it out";
+
+/** Whether a figure sits anywhere under these inline nodes. */
+function holdsFigure(nodes: StmlNode[]): boolean {
+  return nodes.some(
+    (node) => node.type === "element" && (isFigure(node) || holdsFigure(node.children)),
+  );
+}
+
+/**
+ * Inline nodes with every figure lifted out to the top, as the browser draws it: a run around a
+ * figure (`<b>see <diagram/> here</b>`) splits into a copy of the run on each side. Blocks (a
+ * list, a card) keep their figures and lay them out themselves.
+ */
+function liftFigures(nodes: StmlNode[]): StmlNode[] {
+  return nodes.flatMap((node): StmlNode[] => {
+    if (node.type === "text" || !isInlineTag(node.tag) || !holdsFigure(node.children)) {
+      return [node];
+    }
+    const out: StmlNode[] = [];
+    let run: StmlNode[] = [];
+    const flush = () => {
+      // Only space left beside a lifted figure (pretty-printed markup) is dropped with the run.
+      const shows = run.some((part) => part.type === "element" || part.value.trim() !== "");
+      if (shows) out.push({ ...node, children: run });
+      run = [];
+    };
+    for (const part of liftFigures(node.children)) {
+      if (part.type === "element" && isFigure(part)) {
+        flush();
+        out.push(part);
+      } else {
+        run.push(part);
+      }
+    }
+    flush();
+    return out;
+  });
+}
+
+/**
+ * Wrap a paragraph's or heading's inline children in `style`, lifting any figure among them,
+ * however deep, out as a block of its own between the runs of text around it, as the browser
+ * does. A lifted figure draws in `figureStyle`, the style around the paragraph, so it doesn't
+ * turn bold in a heading.
+ */
+function wrapTextAndFigures(
+  children: StmlNode[],
+  width: number,
+  style: StmlStyle,
+  figureStyle: StmlStyle,
+  errors: LayoutErrors,
+): StmlLine[] {
+  const wrapRun = (run: StmlNode[]) => {
+    // A figure inside a block inside inline text (`<b><ul><li><diagram>`) can't be lifted.
+    if (holdsFigure(run)) errors.add(FLATTENED_FIGURE);
+    return run.flatMap((child) => inlineSpans(child, style));
+  };
+  if (!holdsFigure(children)) return wrapSpans(wrapRun(children), width);
+  const out: StmlLine[] = [];
+  let run: StmlNode[] = [];
+  const flush = () => {
+    const spans = wrapRun(run);
+    if (spans.some((span) => span.text.trim() !== "" || span.text === "\n")) {
+      out.push(...wrapSpans(spans, width));
+    }
+    run = [];
+  };
+  for (const child of liftFigures(children)) {
+    if (child.type === "element" && isFigure(child)) {
+      flush();
+      out.push(...layoutBlock(child, width, figureStyle, errors));
+    } else {
+      run.push(child);
+    }
+  }
+  flush();
   return out;
 }
 
@@ -444,8 +554,14 @@ interface DiagramCell {
   dashed: boolean;
   /** Box and label cells: arrows never draw over them. */
   locked: boolean;
+  /** A later cell of a wide character that starts to its left; draws nothing of its own. */
+  continuation?: boolean;
 }
 
+/**
+ * A fixed grid of terminal cells that diagrams draw into: boxes and labels lock their cells,
+ * arrows add line directions to free ones, and `lines()` turns it into styled rows.
+ */
 class DiagramGrid {
   readonly rows: (DiagramCell | null)[][];
 
@@ -453,16 +569,57 @@ class DiagramGrid {
     this.rows = Array.from({ length: height }, () => Array.from({ length: width }, () => null));
   }
 
+  /** The cell at (x, y), or null when it is empty or off the grid. */
   get(x: number, y: number) {
     return this.rows[y]?.[x] ?? null;
   }
 
+  /** Whether (x, y) is on the grid. */
   inside(x: number, y: number) {
     return y >= 0 && y < this.rows.length && x >= 0 && x < this.rows[0]!.length;
   }
 
+  /**
+   * Lock a cell to one character. A wide character (CJK, most emoji, a run of conjoining jamo)
+   * also claims the cells to its right, so the row keeps its width; at the right edge, where it
+   * can't, a space stands in.
+   */
   put(x: number, y: number, text: string, style: StmlStyle) {
-    if (this.inside(x, y)) this.rows[y]![x] = { text, style, bits: 0, dashed: false, locked: true };
+    if (!this.inside(x, y)) return;
+    const span = Math.max(1, measureTextWidth(text));
+    const fits = this.inside(x + span - 1, y);
+    const claimed = fits ? span : 1;
+    for (let i = 0; i < claimed; i++) this.release(x + i, y);
+    const row = this.rows[y]!;
+    row[x] = { text: fits ? text : " ", style, bits: 0, dashed: false, locked: true };
+    for (let i = 1; i < claimed; i++) {
+      row[x + i] = { text: "", style, bits: 0, dashed: false, locked: true, continuation: true };
+    }
+  }
+
+  /** Before a cell is overwritten, blank the rest of any wide character it is part of. */
+  private release(x: number, y: number) {
+    const row = this.rows[y]!;
+    if (!row[x]) return;
+    let head = x;
+    while (head > 0 && row[head]?.continuation) head--;
+    if (head === x && !row[x + 1]?.continuation) return;
+    const blank = () => ({ text: " ", style: {}, bits: 0, dashed: false, locked: true });
+    row[head] = { ...row[head]!, text: " " };
+    for (let i = head + 1; row[i]?.continuation; i++) row[i] = blank();
+  }
+
+  /** Lock cells to a line's text from (x, y), one grapheme at a time; returns the end column. */
+  putLine(x: number, y: number, line: StmlLine): number {
+    for (const span of line.spans) {
+      for (const cluster of textClusters(span.text)) {
+        const cells = measureTextWidth(cluster);
+        if (cells === 0) continue;
+        this.put(x, y, cluster, span);
+        x += cells;
+      }
+    }
+    return x;
   }
 
   /** Join two neighbouring line cells. */
@@ -473,6 +630,7 @@ class DiagramGrid {
     this.addBits(bx, by, back, style, dashed);
   }
 
+  /** Add line directions to a free or line cell; locked cells keep what they hold. */
   addBits(x: number, y: number, bits: number, style: StmlStyle, dashed: boolean) {
     if (!this.inside(x, y)) return;
     const cell = this.rows[y]![x];
@@ -502,10 +660,12 @@ class DiagramGrid {
     return true;
   }
 
+  /** The grid as styled rows, line cells drawn as box-drawing glyphs, trailing blanks trimmed. */
   lines(): StmlLine[] {
     return this.rows.map((row) => {
       const line: StmlLine = { spans: [] };
       for (const cell of row) {
+        if (cell?.continuation) continue;
         if (!cell) {
           pushSpan(line, { text: " " });
           continue;
@@ -534,10 +694,17 @@ function clipLine(line: StmlLine, width: number): StmlLine {
     const fitted = sliceTextByWidth(span.text, 0, width - used).text;
     if (fitted) spans.push({ ...span, text: fitted });
     used += measureTextWidth(fitted);
+    // A span cut short ends the line: later text must not fill the gap a wide character left.
+    // Widths, not lengths: a leading zero-width character is dropped without cutting anything.
+    if (measureTextWidth(fitted) < measureTextWidth(span.text)) break;
   }
   return { spans };
 }
 
+/**
+ * Lay a <diagram> out as box art: placed by the shared layered layout in cells, then boxes,
+ * arrows, group frames, and edge labels drawn in that order into a grid.
+ */
 function layoutDiagram(
   el: StmlElement,
   width: number,
@@ -554,12 +721,13 @@ function layoutDiagram(
   const labels = new Map<string, StmlLine[]>();
   const fieldRows = new Map<string, StmlLine[]>();
   const sizes = new Map<string, DiagramSize>();
+  const naturalWidth = new Map<string, number>();
   for (const node of spec.nodes) {
     const spans = node.children.flatMap((child) =>
       inlineSpans(child, node.fields ? { ...style, bold: true } : style),
     );
-    const wrapped = spans.some((span) => span.text.trim() !== "")
-      ? wrapSpans(spans, maxInner)
+    const wrapped = shows(spans)
+      ? trimBlankLines(wrapSpans(spans, maxInner))
       : [{ spans: [{ ...style, text: node.id }] }];
     labels.set(node.id, wrapped);
     let rows: StmlLine[] = [];
@@ -573,15 +741,22 @@ function layoutDiagram(
             : field.key === "fk"
               ? [{ text: "◇ ", fg: "muted" }]
               : [{ text: "  " }];
-        const text = field.children.flatMap((child) => inlineSpans(child, style));
-        return clipLine(
-          { spans: [...marker, ...(text.length > 0 ? text : [{ text: field.id }])] },
-          maxInner,
-        );
+        // A field is one row: a break inside it reads as a space.
+        const text = field.children
+          .flatMap((child) => inlineSpans(child, style))
+          .map((span) => ({ ...span, text: span.text.replaceAll("\n", " ") }));
+        const row: StmlLine = {
+          spans: [...marker, ...(shows(text) ? text : [{ text: field.id }])],
+        };
+        if (lineWidth(row) > maxInner) {
+          errors.add(`a field of <entity id="${node.id}"> is wider than the note; clipped`);
+        }
+        return clipLine(row, maxInner);
       });
       fieldRows.set(node.id, rows);
     }
     const inner = Math.max(1, ...wrapped.map(lineWidth), ...rows.map(lineWidth));
+    naturalWidth.set(node.id, inner + 4);
     sizes.set(node.id, {
       width: inner + 4,
       height: wrapped.length + 2 + (node.fields ? rows.length + 1 : 0),
@@ -591,22 +766,47 @@ function layoutDiagram(
   const grouping = diagramGrouping(spec, (cluster) =>
     cluster.label ? measureTextWidth(cluster.label) + 6 : 4,
   );
-  const placed = placeDiagram(
-    spec.nodes.map((node) => node.id),
-    spec.edges,
-    sizes,
-    {
-      nodeGap: 2,
-      layerGap: 3,
-      waypointWidth: 1,
-      clusterPadX: 2,
-      clusterPadTop: 2,
-      clusterPadBottom: 2,
-      clusterGap: 2,
-    },
-    grouping,
-  );
+  const place = () =>
+    placeDiagram(
+      spec.nodes.map((node) => node.id),
+      spec.edges,
+      sizes,
+      {
+        nodeGap: 2,
+        layerGap: 3,
+        waypointWidth: 1,
+        clusterPadX: 2,
+        clusterPadTop: 2,
+        clusterPadBottom: 2,
+        clusterGap: 2,
+      },
+      grouping,
+    );
+  let placed = place();
+  // A box needs a column per arrow on each edge, a cell apart, or two arrows share a column and
+  // read as one; widen any that are too narrow (capped at the note's width) and place again.
+  const exitsOf = new Map<string, number>();
+  const entriesOf = new Map<string, number>();
+  for (const chain of placed.chains) {
+    for (let hop = 1; hop < chain.ids.length; hop++) {
+      const upper = chain.ids[hop - 1]!;
+      const lower = chain.ids[hop]!;
+      exitsOf.set(upper, (exitsOf.get(upper) ?? 0) + 1);
+      entriesOf.set(lower, (entriesOf.get(lower) ?? 0) + 1);
+    }
+  }
+  let widened = false;
+  for (const [id, size] of sizes) {
+    const arrows = Math.max(exitsOf.get(id) ?? 0, entriesOf.get(id) ?? 0);
+    const need = Math.min(maxInner + 4, 2 * arrows + 3);
+    if (size.width < need) {
+      sizes.set(id, { ...size, width: need });
+      widened = true;
+    }
+  }
+  if (widened) placed = place();
   const ports = diagramPorts(placed, 2);
+  const busRows = spreadBusRows(placed, ports, 1, 1, Math.floor);
   const labelRoom = Math.max(
     0,
     ...spec.edges.map((edge) => measureTextWidth(edge.label ?? "") + 2),
@@ -614,14 +814,7 @@ function layoutDiagram(
   const grid = new DiagramGrid(placed.height, placed.width + labelRoom);
 
   const toneOf = new Map(spec.nodes.map((node) => [node.id, node.tone]));
-  const putText = (x: number, y: number, line: StmlLine) => {
-    for (const span of line.spans) {
-      for (const ch of span.text) {
-        grid.put(x, y, ch, span);
-        x += measureTextWidth(ch);
-      }
-    }
-  };
+  const putText = (x: number, y: number, line: StmlLine) => grid.putLine(x, y, line);
   for (const box of placed.nodes.values()) {
     if (box.dummy) continue;
     const borderStyle: StmlStyle = { fg: toneOf.get(box.id) ?? "note-border" };
@@ -640,29 +833,30 @@ function layoutDiagram(
       grid.put(right, y, "│", borderStyle);
       for (let x = box.x + 1; x < right; x++) grid.put(x, y, " ", {});
     }
+    // A box widened for its arrows keeps its text centred.
+    const indent = box.x + 2 + Math.floor((box.width - naturalWidth.get(box.id)!) / 2);
     const title = labels.get(box.id)!;
-    title.forEach((line, row) => putText(box.x + 2, box.y + 1 + row, line));
+    title.forEach((line, row) => putText(indent, box.y + 1 + row, line));
     const rows = fieldRows.get(box.id);
     if (rows) {
       const rule = box.y + 1 + title.length;
       grid.put(box.x, rule, "├", borderStyle);
       grid.put(right, rule, "┤", borderStyle);
       for (let x = box.x + 1; x < right; x++) grid.put(x, rule, "─", borderStyle);
-      rows.forEach((line, row) => putText(box.x + 2, rule + 1 + row, line));
-    }
-  }
-
-  const fanIn = new Map<string, number>();
-  const fanOut = new Map<string, number>();
-  for (const chain of placed.chains) {
-    for (let hop = 1; hop < chain.ids.length; hop++) {
-      fanOut.set(chain.ids[hop - 1]!, (fanOut.get(chain.ids[hop - 1]!) ?? 0) + 1);
-      fanIn.set(chain.ids[hop]!, (fanIn.get(chain.ids[hop]!) ?? 0) + 1);
+      rows.forEach((line, row) => putText(indent, rule + 1 + row, line));
     }
   }
 
   // Edge labels go on last, so they can see the group borders and stay off them.
-  const edgeLabels: { text: string; name: string; spots: [number, number][] }[] = [];
+  // Each spot keeps the stretch between it and its arrow, best left clear: a label with another
+  // line between it and its own arrow reads as that line's.
+  interface LabelSpot {
+    x: number;
+    y: number;
+    gapX: number;
+    gapWidth: number;
+  }
+  const edgeLabels: { text: string; name: string; spots: LabelSpot[] }[] = [];
   placed.chains.forEach((chain, index) => {
     const edge = spec.edges[index]!;
     const lineStyle: StmlStyle = { fg: edge.tone ?? "muted" };
@@ -671,18 +865,10 @@ function layoutDiagram(
       const upper = placed.nodes.get(chain.ids[hop - 1]!)!;
       const lower = placed.nodes.get(chain.ids[hop]!)!;
       const port = ports.get(`${index}:${hop}`)!;
-      let exitX = Math.floor(port.exit);
-      let entryX = Math.floor(port.entry);
-      // A lone arrow between boxes that overlap sideways drops straight instead of jogging.
-      const within = (box: typeof lower, at: number) =>
-        box.dummy ? at === box.x : at >= box.x + 2 && at <= box.x + box.width - 3;
-      if (exitX !== entryX && (fanIn.get(lower.id) ?? 0) <= 1 && within(lower, exitX)) {
-        entryX = exitX;
-      } else if (exitX !== entryX && (fanOut.get(upper.id) ?? 0) <= 1 && within(upper, entryX)) {
-        exitX = entryX;
-      }
+      const exitX = Math.floor(port.exit);
+      const entryX = Math.floor(port.entry);
       const band = placed.layers[upper.layer]!;
-      const bus = band.bus + 1;
+      const bus = band.bus + 1 + busRows.get(`${index}:${hop}`)!;
       const startY = upper.dummy ? upper.y : upper.y + upper.height;
       const endY = lower.y - 1;
       const points: [number, number][] = [
@@ -717,14 +903,18 @@ function layoutDiagram(
         // Beside the arrow on any row it runs down, nearest the source first; right of the
         // line before left of it.
         const labelWidth = measureTextWidth(edge.label);
-        const spots: [number, number][] = [];
+        const spots: LabelSpot[] = [];
         const beside = (x: number, y: number) => {
           for (let reach = 0; reach < 6; reach++) {
-            spots.push([x + 2 + reach, y], [x - 1 - labelWidth - reach, y]);
+            spots.push(
+              { x: x + 2 + reach, y, gapX: x + 1, gapWidth: 1 + reach },
+              { x: x - 1 - labelWidth - reach, y, gapX: x - 1 - reach, gapWidth: 1 + reach },
+            );
           }
         };
         for (let y = startY; y < bus; y++) beside(exitX, y);
-        spots.push([Math.max(exitX, entryX) + 2, bus]);
+        const busEnd = Math.max(exitX, entryX);
+        spots.push({ x: busEnd + 2, y: bus, gapX: busEnd + 1, gapWidth: 1 });
         for (let y = bus + 1; y <= endY; y++) beside(entryX, y);
         edgeLabels.push({ text: edge.label, name: `${edge.from} → ${edge.to}`, spots });
       }
@@ -785,12 +975,17 @@ function layoutDiagram(
       }
       return true;
     };
+    // Nothing between a label and its arrow first; in a tight fan of arrows, where no such
+    // spot is left, the nearest free one rather than no label at all.
+    const clear = (spot: LabelSpot) => grid.free(spot.gapX, spot.y, spot.gapWidth);
     const spot =
-      label.spots.find(([x, y]) => grid.free(x - 1, y, labelWidth + 2)) ??
-      label.spots.find(([x, y]) => grid.free(x, y, labelWidth)) ??
-      label.spots.find(([x, y]) => overFrame(x, y));
+      label.spots.find((at) => clear(at) && grid.free(at.x - 1, at.y, labelWidth + 2)) ??
+      label.spots.find((at) => clear(at) && grid.free(at.x, at.y, labelWidth)) ??
+      label.spots.find((at) => clear(at) && overFrame(at.x, at.y)) ??
+      label.spots.find((at) => grid.free(at.x, at.y, labelWidth)) ??
+      label.spots.find((at) => overFrame(at.x, at.y));
     if (spot) {
-      putText(spot[0], spot[1], { spans: [{ text: label.text, fg: "muted", italic: true }] });
+      putText(spot.x, spot.y, { spans: [{ text: label.text, fg: "muted", italic: true }] });
     } else {
       errors.add(`no room for the label "${label.text}" on ${label.name}`);
     }
@@ -817,6 +1012,7 @@ function fitDrawn(drawn: StmlLine[], width: number, tag: string, errors: LayoutE
 // Actor boxes across the top, dashed lifelines down from each, and one message per two rows:
 // its label, then its arrow. A message an actor sends itself loops right of its lifeline.
 
+/** Lay a <sequence> out as actor boxes, dashed lifelines, and two rows per message. */
 function layoutSequence(
   el: StmlElement,
   width: number,
@@ -830,8 +1026,8 @@ function layoutSequence(
   const maxActor = Math.max(4, Math.min(24, width - 4));
   const actorLabels = spec.actors.map((actor) => {
     const spans = actor.children.flatMap((child) => inlineSpans(child, { ...style, bold: true }));
-    return spans.some((span) => span.text.trim() !== "")
-      ? wrapSpans(spans, maxActor)
+    return shows(spans)
+      ? trimBlankLines(wrapSpans(spans, maxActor))
       : [{ spans: [{ ...style, bold: true, text: actor.id }] }];
   });
   const actorWidths = actorLabels.map((lines) => Math.max(1, ...lines.map(lineWidth)) + 4);
@@ -841,7 +1037,12 @@ function layoutSequence(
       .flatMap((child) => inlineSpans(child, style))
       .map((span) => ({ ...span, text: span.text.replaceAll("\n", " ") }));
     const line = wrapSpans(spans, Number.MAX_SAFE_INTEGER)[0] ?? { spans: [] };
-    return clipLine(line, Math.max(8, width - 8));
+    const room = Math.max(8, width - 8);
+    if (lineWidth(line) <= room) return line;
+    errors.add("a <msg> label is wider than the note; cut short");
+    const cut = clipLine(line, room - 1);
+    const last = cut.spans[cut.spans.length - 1];
+    return { spans: [...cut.spans, { ...(last ?? style), text: "…" }] };
   });
 
   const { centers, width: total } = placeSequence(
@@ -855,14 +1056,7 @@ function layoutSequence(
   );
   const height = headerHeight + 1 + spec.messages.length * 2 + 1;
   const grid = new DiagramGrid(height, total + 1);
-  const putLine = (x: number, y: number, line: StmlLine) => {
-    for (const span of line.spans) {
-      for (const ch of span.text) {
-        grid.put(x, y, ch, span);
-        x += measureTextWidth(ch);
-      }
-    }
-  };
+  const putLine = (x: number, y: number, line: StmlLine) => grid.putLine(x, y, line);
 
   spec.actors.forEach((actor, index) => {
     const boxWidth = actorWidths[index]!;
@@ -926,6 +1120,7 @@ function layoutSequence(
 // One row per frame, indented under its caller with tree connectors. Changed frames carry a
 // marker (+ added, − removed, ~ changed); a removed frame is struck through; `at` trails dim.
 
+/** Lay a <callstack> out as a tree of frames with connectors and change markers. */
 function layoutCallstack(
   el: StmlElement,
   width: number,
@@ -976,6 +1171,9 @@ function layoutCallstack(
     });
   };
   walk(spec.frames, "", 0);
+  if (lines.some((line) => lineWidth(line) > width)) {
+    errors.add(`<callstack> nests deeper than the note is wide; frames are clipped`);
+  }
   return lines.map((line) => clipLine(line, width));
 }
 
@@ -1139,10 +1337,12 @@ function layoutRow(
   style: StmlStyle,
   errors: LayoutErrors,
 ): StmlLine[] {
-  const children = el.children.filter(
+  // A figure wrapped in inline markup is a column of its own, as in the browser.
+  const items = holdsFigure(el.children) ? liftFigures(el.children) : el.children;
+  const children = items.filter(
     (child): child is StmlElement => child.type === "element" && !isInlineTag(child.tag),
   );
-  const looseInline = el.children.filter(
+  const looseInline = items.filter(
     (child) => child.type === "text" || (child.type === "element" && isInlineTag(child.tag)),
   );
 
@@ -1168,7 +1368,8 @@ function layoutRow(
   if (available < children.length) {
     // Too narrow to sit side by side — degrade to stacked blocks.
     errors.add("<row> too narrow for its columns; stacking vertically");
-    return children.flatMap((child) => layoutBlock(child, width, style, errors));
+    const above = looseInline.length > 0 ? layoutBlockNodes(looseInline, width, style, errors) : [];
+    return [...above, ...children.flatMap((child) => layoutBlock(child, width, style, errors))];
   }
 
   const widths = fixed.map((w) => {
@@ -1232,9 +1433,12 @@ function layoutBlock(
       return layoutRow(el, width, style, errors);
 
     case "paragraph":
-      return wrapSpans(
-        el.children.flatMap((child) => inlineSpans(child, mergeStyle(style, attrStyle(el.attrs)))),
+      return wrapTextAndFigures(
+        el.children,
         width,
+        mergeStyle(style, attrStyle(el.attrs)),
+        style,
+        errors,
       );
 
     case "heading":
@@ -1246,10 +1450,7 @@ function layoutBlock(
       if (role === "title") {
         base.underline = true;
       }
-      return wrapSpans(
-        el.children.flatMap((child) => inlineSpans(child, base)),
-        width,
-      );
+      return wrapTextAndFigures(el.children, width, base, style, errors);
     }
 
     case "divider":
@@ -1370,6 +1571,7 @@ function layoutBlockNodes(
     if (run.length === 0) {
       return;
     }
+    if (holdsFigure(run)) errors.add(FLATTENED_FIGURE);
     const spans = run.flatMap((node) => inlineSpans(node, style));
     const meaningful = spans.some((span) => span.text.trim() !== "" || span.text === "\n");
     if (meaningful) {
@@ -1378,7 +1580,8 @@ function layoutBlockNodes(
     run = [];
   };
 
-  for (const node of nodes) {
+  // Figures inside inline runs are lifted out to draw as blocks, as in the browser.
+  for (const node of holdsFigure(nodes) ? liftFigures(nodes) : nodes) {
     if (node.type === "text" || isInlineTag(node.tag)) {
       run.push(node);
       continue;

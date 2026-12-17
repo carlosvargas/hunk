@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { parseStml, type StmlElement } from "./parse";
-import { placeDiagram, readDiagram } from "./diagram";
+import {
+  diagramPorts,
+  placeDiagram,
+  readDiagram,
+  spreadBusRows,
+  type DiagramSize,
+  type PlacedDiagram,
+} from "./diagram";
 
 const diagramOf = (markup: string) => parseStml(markup).nodes[0] as StmlElement;
 
@@ -208,5 +215,297 @@ describe("groups and entities", () => {
     expect(first!.x + first!.width).toBeLessThanOrEqual(second!.x);
     expect(first!.y).toBe(second!.y);
     expect(first!.height).toBe(second!.height);
+  });
+});
+
+describe("readDiagram edge cases", () => {
+  test("accepts ids and field names in any script", () => {
+    const spec = readDiagram(
+      diagramOf(
+        '<diagram><node id="café">Café</node><entity id="usuários"><field>código</field></entity>' +
+          '<edge from="café" to="usuários.código"/></diagram>',
+      ),
+    );
+    expect(spec.errors).toEqual([]);
+    expect(spec.edges).toEqual([
+      { from: "café", to: "usuários", label: "código", dashed: false, toField: "código" },
+    ]);
+  });
+
+  test("a generated id never takes one written later in the diagram", () => {
+    const spec = readDiagram(
+      diagramOf('<diagram><node>first</node><node id="node-1">named</node></diagram>'),
+    );
+    expect(spec.errors).toEqual([]);
+    expect(spec.nodes.map((node) => node.id)).toEqual(["node-2", "node-1"]);
+  });
+
+  test("says a field edge back to its own entity isn't drawn yet", () => {
+    const spec = readDiagram(
+      diagramOf(
+        '<diagram><entity id="users"><field>id</field><field>manager_id</field></entity>' +
+          '<edge from="users.manager_id" to="users.id"/></diagram>',
+      ),
+    );
+    expect(spec.edges).toEqual([]);
+    expect(spec.errors.join("\n")).toContain("self-references aren't drawn yet");
+  });
+
+  test("cuts runaway labels and refs before any renderer sees them", () => {
+    const long = "y".repeat(57_000);
+    const spec = readDiagram(
+      diagramOf(
+        `<diagram><node id="a">${"a ".repeat(2000)}</node><node id="b">b</node>` +
+          `<group label="${long}"><node id="c">c</node></group>` +
+          `<edge from="a" to="b" label="${long}"/><edge from="${long}" to="b"/></diagram>`,
+      ),
+    );
+    expect(spec.edges[0]!.label!.length).toBeLessThanOrEqual(60);
+    expect(spec.clusters[0]!.label.length).toBeLessThanOrEqual(60);
+    const text = spec.nodes[0]!.children.map((node) => (node.type === "text" ? node.value : ""));
+    expect(text.join("").length).toBeLessThanOrEqual(120);
+    expect(Math.max(...spec.errors.map((error) => error.length))).toBeLessThan(200);
+  });
+
+  test("generated ids never collide with each other either", () => {
+    const spec = readDiagram(
+      diagramOf(
+        '<diagram><node>A</node><node>B</node><node>C</node><node id="node-2">D</node></diagram>',
+      ),
+    );
+    expect(spec.errors).toEqual([]);
+    expect(spec.nodes.map((node) => node.id)).toEqual(["node-1", "node-3", "node-4", "node-2"]);
+  });
+
+  test("indentation between pretty-printed fields stays out of an entity's title", () => {
+    const fields = Array.from({ length: 16 }, (_, i) => `\n      <field>col_${i}</field>`).join("");
+    const spec = readDiagram(
+      diagramOf(`<diagram><entity id="t">orders${fields}\n</entity></diagram>`),
+    );
+    expect(spec.errors).toEqual([]);
+    const title = spec.nodes[0]!.children;
+    expect(title).toHaveLength(1);
+    expect((title[0] as { value: string }).value.trim()).toBe("orders");
+  });
+
+  test("a label attribute is decoded once, like every other attribute", () => {
+    const spec = readDiagram(diagramOf('<diagram><entity id="t" label="AT&amp;amp;T"/></diagram>'));
+    expect(spec.nodes[0]!.children).toEqual([{ type: "text", value: "AT&amp;amp;T" }]);
+  });
+
+  test("an unusable id is echoed without splitting a character", () => {
+    const spec = readDiagram(
+      diagramOf(`<diagram><node id="a${"𝐀".repeat(70)}">x</node></diagram>`),
+    );
+    expect(spec.errors[0]).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
+  });
+});
+
+describe("diagramPorts", () => {
+  const box = (id: string, x: number, y: number, width: number, layer: number) => ({
+    id,
+    x,
+    y,
+    width,
+    height: 3,
+    layer,
+    dummy: false,
+  });
+  const placedOf = (nodes: ReturnType<typeof box>[], chains: string[][]): PlacedDiagram => ({
+    nodes: new Map(nodes.map((node) => [node.id, node])),
+    layers: [],
+    chains: chains.map((ids) => ({ ids, reversed: false })),
+    clusters: [],
+    width: 60,
+    height: 20,
+  });
+
+  test("a lone arrow between boxes that overlap sideways drops straight", () => {
+    const ports = diagramPorts(
+      placedOf([box("a", 0, 0, 20, 0), box("b", 6, 6, 20, 1)], [["a", "b"]]),
+      2,
+    );
+    expect(ports.get("0:1")).toEqual({ exit: 10, entry: 10 });
+  });
+
+  test("a port on a box's inset edge does not count as over the box", () => {
+    // a exits at 24, exactly b's right inset edge (6 + 20 - 2), so b's entry stays put and the
+    // arrow straightens onto a instead, where 16 is well inside.
+    const ports = diagramPorts(
+      placedOf([box("a", 14, 0, 20, 0), box("b", 6, 6, 20, 1)], [["a", "b"]]),
+      2,
+    );
+    expect(ports.get("0:1")).toEqual({ exit: 16, entry: 16 });
+  });
+
+  test("an arrow into a box with several arrivals keeps its own spread port", () => {
+    const ports = diagramPorts(
+      placedOf(
+        [box("a", 0, 0, 10, 0), box("c", 30, 0, 10, 0), box("b", 0, 6, 40, 1)],
+        [
+          ["a", "b"],
+          ["c", "b"],
+        ],
+      ),
+      2,
+    );
+    // b takes two arrows, so neither may pull b's ports together.
+    expect(ports.get("0:1")!.entry).not.toBe(ports.get("1:1")!.entry);
+  });
+});
+
+describe("spreadBusRows", () => {
+  const options = {
+    nodeGap: 2,
+    layerGap: 3,
+    waypointWidth: 1,
+    clusterPadX: 2,
+    clusterPadTop: 2,
+    clusterPadBottom: 2,
+    clusterGap: 2,
+  };
+
+  /** Every pair of runs that share a row and overlap but aren't one fan, as drawn in cells. */
+  function mergedRuns(ids: string[], edges: { from: string; to: string }[]) {
+    // Boxes wide enough for a column per arrow, as the terminal sizes them.
+    const sizes = new Map<string, DiagramSize>(ids.map((id) => [id, { width: 5, height: 3 }]));
+    const degree = (id: string) =>
+      Math.max(
+        edges.filter((edge) => edge.from === id).length,
+        edges.filter((edge) => edge.to === id).length,
+      );
+    for (const id of ids) sizes.set(id, { width: Math.max(5, 4 * degree(id) + 3), height: 3 });
+    const placed = placeDiagram(ids, edges, sizes, options);
+    const ports = diagramPorts(placed, 2);
+    const rows = spreadBusRows(placed, ports, 1, 1, Math.floor);
+    const runs = placed.chains.flatMap((chain, index) =>
+      chain.ids.slice(1).map((lower, at) => {
+        const key = `${index}:${at + 1}`;
+        const port = ports.get(key)!;
+        const [exit, entry] = [Math.floor(port.exit), Math.floor(port.entry)];
+        return {
+          index,
+          layer: placed.nodes.get(chain.ids[at]!)!.layer,
+          upper: chain.ids[at]!,
+          lower,
+          reversed: chain.reversed,
+          row: rows.get(key)!,
+          left: Math.min(exit, entry),
+          right: Math.max(exit, entry),
+        };
+      }),
+    );
+    return runs.flatMap((a, i) =>
+      runs.slice(i + 1).filter((b) => {
+        if (a.index === b.index || a.layer !== b.layer || a.row !== b.row) return false;
+        if (a.left === a.right || b.left === b.right) return false;
+        if (a.reversed === b.reversed && (a.upper === b.upper || a.lower === b.lower)) return false;
+        return Math.min(a.right, b.right) - Math.max(a.left, b.left) >= 1;
+      }),
+    );
+  }
+
+  /** Pairs of unrelated runs joined into one line on a row through a chain of overlaps. */
+  function sharedLines(ids: string[], edges: { from: string; to: string }[]) {
+    // Sized as the terminal sizes one-letter boxes: a column per arrow, a cell apart.
+    const arrows = (id: string) =>
+      Math.max(
+        edges.filter((edge) => edge.from === id).length,
+        edges.filter((edge) => edge.to === id).length,
+      );
+    const sizes = new Map<string, DiagramSize>(
+      ids.map((id) => [id, { width: Math.max(5, 2 * arrows(id) + 3), height: 3 }]),
+    );
+    const placed = placeDiagram(ids, edges, sizes, options);
+    const ports = diagramPorts(placed, 2);
+    const rows = spreadBusRows(placed, ports, 1, 1, Math.floor);
+    const runs = placed.chains.flatMap((chain, index) =>
+      chain.ids.slice(1).map((lower, at) => {
+        const port = ports.get(`${index}:${at + 1}`)!;
+        const [exit, entry] = [Math.floor(port.exit), Math.floor(port.entry)];
+        return {
+          layer: placed.nodes.get(chain.ids[at]!)!.layer,
+          row: rows.get(`${index}:${at + 1}`)!,
+          upper: chain.ids[at]!,
+          lower,
+          reversed: chain.reversed,
+          left: Math.min(exit, entry),
+          right: Math.max(exit, entry),
+        };
+      }),
+    );
+    type Run = (typeof runs)[number];
+    const touch = (a: Run, b: Run) =>
+      a.layer === b.layer && a.row === b.row && a.left - 1 < b.right && b.left - 1 < a.right;
+    const related = (a: Run, b: Run) =>
+      a.reversed === b.reversed && (a.upper === b.upper || a.lower === b.lower);
+    const bad: [string, string][] = [];
+    runs.forEach((run) => {
+      const line = new Set([run]);
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const other of runs) {
+          if (!line.has(other) && [...line].some((member) => touch(member, other))) {
+            line.add(other);
+            grew = true;
+          }
+        }
+      }
+      for (const other of line) {
+        if (!related(run, other))
+          bad.push([`${run.upper}→${run.lower}`, `${other.upper}→${other.lower}`]);
+      }
+    });
+    return bad;
+  }
+
+  test("arrows into one box from opposite directions get rows of their own", () => {
+    const edges = [
+      { from: "A", to: "B" },
+      { from: "C", to: "B" },
+      { from: "B", to: "A" },
+    ];
+    expect(mergedRuns(["A", "B", "C"], edges)).toEqual([]);
+  });
+
+  test("a run that must sit above another is placed there", () => {
+    const edges = [
+      { from: "E", to: "C" },
+      { from: "D", to: "C" },
+      { from: "E", to: "B" },
+      { from: "C", to: "B" },
+      { from: "A", to: "B" },
+    ];
+    expect(mergedRuns(["A", "B", "C", "D", "E"], edges)).toEqual([]);
+  });
+
+  test("a chain of fans doesn't join into one line on a row", () => {
+    // B fans out to A, E, and C; D→C fans in with B→C, but D→C and B→E are unrelated, so the
+    // three can't share one line, or D→C reads as D→E.
+    const edges = [
+      { from: "B", to: "A" },
+      { from: "B", to: "E" },
+      { from: "D", to: "C" },
+      { from: "B", to: "C" },
+    ];
+    expect(sharedLines(["A", "B", "C", "D", "E"], edges)).toEqual([]);
+  });
+
+  test("no two unrelated runs share a row where they overlap, over many small graphs", () => {
+    let seed = 42;
+    const random = () => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
+      return seed / 2 ** 31;
+    };
+    const int = (max: number) => Math.floor(random() * (max + 1));
+    for (let round = 0; round < 400; round++) {
+      const ids = Array.from({ length: 3 + int(4) }, (_, k) => String.fromCharCode(65 + k));
+      const edges: { from: string; to: string }[] = [];
+      for (let count = 2 + int(5); count > 0; count--) {
+        const [a, b] = [int(ids.length - 1), int(ids.length - 1)];
+        if (a !== b) edges.push({ from: ids[a]!, to: ids[b]! });
+      }
+      expect({ edges, merged: mergedRuns(ids, edges) }).toEqual({ edges, merged: [] });
+    }
   });
 });

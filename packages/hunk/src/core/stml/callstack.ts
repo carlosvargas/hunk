@@ -12,6 +12,14 @@
 //   </callstack>
 
 import { stmlTagRole } from "../review/stml";
+import {
+  blockNote,
+  clampInline,
+  clampNote,
+  clampText,
+  MAX_LABEL_CHARS,
+  withoutLayoutWhitespace,
+} from "./label";
 import type { StmlElement, StmlNode } from "./parse";
 
 /** Most frames one call stack may hold. */
@@ -36,20 +44,21 @@ export interface CallstackSpec {
   errors: string[];
 }
 
-const CHANGES: Readonly<Record<string, CallstackChange>> = {
-  added: "added",
-  add: "added",
-  new: "added",
-  "+": "added",
-  removed: "removed",
-  remove: "removed",
-  deleted: "removed",
-  "-": "removed",
-  changed: "changed",
-  change: "changed",
-  modified: "changed",
-  "~": "changed",
-};
+// A Map, not an object: `change="constructor"` must miss, not find Object.prototype's.
+const CHANGES: ReadonlyMap<string, CallstackChange> = new Map([
+  ["added", "added"],
+  ["add", "added"],
+  ["new", "added"],
+  ["+", "added"],
+  ["removed", "removed"],
+  ["remove", "removed"],
+  ["deleted", "removed"],
+  ["-", "removed"],
+  ["changed", "changed"],
+  ["change", "changed"],
+  ["modified", "changed"],
+  ["~", "changed"],
+]);
 
 /** Read a <callstack> element's nested <frame>s into a spec. */
 export function readCallstack(el: StmlElement): CallstackSpec {
@@ -77,16 +86,29 @@ export function readCallstack(el: StmlElement): CallstackSpec {
       }
       count++;
       const rawChange = child.attrs.change?.trim().toLowerCase();
-      const change = rawChange === undefined ? undefined : CHANGES[rawChange];
+      const change = rawChange === undefined ? undefined : CHANGES.get(rawChange);
       if (rawChange !== undefined && change === undefined) {
-        errors.push(`<frame change="${rawChange}"> is not added, removed, or changed`);
+        errors.push(
+          `<frame change="${clampText(rawChange, 20).text}"> is not added, removed, or changed`,
+        );
       }
-      const label = child.children.filter(
-        (node) => node.type === "text" || stmlTagRole(node.tag) !== "callstack-frame",
+      const text = withoutLayoutWhitespace(
+        child.children,
+        (node) => node.type === "element" && stmlTagRole(node.tag) === "callstack-frame",
       );
+      const flat = blockNote("a <frame>", text);
+      if (flat) errors.push(flat);
+      const label = clampInline(text, MAX_LABEL_CHARS);
+      const at = clampText(child.attrs.at?.trim() ?? "", MAX_LABEL_CHARS);
+      const note =
+        clampNote("a <frame>", MAX_LABEL_CHARS, label) ??
+        (at.clipped
+          ? `a <frame> has an at over ${MAX_LABEL_CHARS} characters; cut short`
+          : undefined);
+      if (note) errors.push(note);
       frames.push({
-        children: label,
-        at: child.attrs.at?.trim() || undefined,
+        children: label.nodes,
+        at: at.text || undefined,
         change,
         tone: child.attrs.tone ?? child.attrs.color,
         frames: read(child.children, depth + 1, "frame"),

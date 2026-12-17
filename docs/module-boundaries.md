@@ -47,8 +47,9 @@ Other workspaces are bounded units rather than one tier in that stack:
   the auto-split threshold, `core/documents/highlightRenderOptions.ts` for Pierre's highlight
   options), and the command vocabulary on a closed import set (`core/run/commandCatalog.ts`,
   `core/run/keyChordLabels.ts`, and the chord grammar in `extension-api/keys.ts`), and the
-  STML parser (`core/stml/parse.ts`, with the `lib/terminalText.ts` sanitizer it runs) on a
-  closed set of its own. Nothing in the CLI imports it (`cli-never-imports-web-client`).
+  STML parser and figure readers (`core/stml/parse.ts`, the `lib/terminalText.ts` sanitizer it
+  runs, and `core/stml/{diagram,sequence,callstack,label}.ts`, which read and place diagrams,
+  sequences, and call stacks for both renderers) on a closed set of its own. Nothing in the CLI imports it (`cli-never-imports-web-client`).
 
 Current `core/` modules are `changeset/`, `documents/`, `feedback/`, `highlights/`, `history/`, `install/`, `patch/`, `process/`, `review/`,
 `run/`, `stml/`, `theme/`, `vcs/`, and `watch/`. Its root contains `bootstrap.ts`, `liveComments.ts`,

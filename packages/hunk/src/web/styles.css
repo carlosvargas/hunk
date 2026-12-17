@@ -3068,11 +3068,22 @@ body {
 }
 
 .stml-diagram-svg {
+  /* Natural size: a diagram wider than the note scrolls rather than shrinking its text. */
   display: block;
-  max-width: 100%;
+  max-width: none;
   height: auto;
   margin: 0 auto;
   font: 13px var(--ui-font);
+}
+
+/* A <node> outside any <diagram> still reads as a box, as in the terminal. */
+div.stml-diagram-node {
+  display: inline-block;
+  margin: 2px 0;
+  padding: 2px 1ch;
+  border: 1px solid var(--hunk-border);
+  border-radius: 8px;
+  background: var(--hunk-panel-alt);
 }
 
 .stml-diagram-node rect {

@@ -27,4 +27,39 @@ describe("readCallstack", () => {
     expect(spec.errors.join("\n")).toContain("not added, removed, or changed");
     expect(spec.errors.join("\n")).toContain("only <frame>s");
   });
+
+  test("a change named like an Object property is unknown, not a crash", () => {
+    for (const change of ["constructor", "__proto__", "toString"]) {
+      const spec = readCallstack(
+        elementOf(`<callstack><frame change="${change}">x</frame></callstack>`),
+      );
+      expect(spec.frames[0]!.change).toBeUndefined();
+      expect(spec.errors.join("\n")).toContain("not added, removed, or changed");
+    }
+  });
+
+  test("cuts a runaway label and location", () => {
+    const spec = readCallstack(
+      elementOf(
+        `<callstack><frame at="${"a".repeat(5000)}">${"x".repeat(5000)}</frame></callstack>`,
+      ),
+    );
+    const frame = spec.frames[0]!;
+    expect(frame.at!.length).toBeLessThanOrEqual(120);
+    expect((frame.children[0] as { value: string }).value.length).toBeLessThanOrEqual(120);
+    expect(spec.errors.join("\n")).toContain("cut short");
+  });
+
+  test("indentation between pretty-printed frames is not part of the label", () => {
+    const children = Array.from({ length: 20 }, (_, i) => `\n    <frame>child${i}</frame>`).join(
+      "",
+    );
+    const spec = readCallstack(
+      elementOf(`<callstack><frame>Parent#call${children}\n  </frame></callstack>`),
+    );
+    expect(spec.errors).toEqual([]);
+    const label = spec.frames[0]!.children;
+    expect(label).toHaveLength(1);
+    expect((label[0] as { value: string }).value.trim()).toBe("Parent#call");
+  });
 });

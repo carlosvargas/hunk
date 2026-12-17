@@ -143,6 +143,8 @@ SVG in the browser review). Name boxes and edges, never positions:
 \`tone\` colors a box or edge; \`style="dashed"\` dashes an edge; an edge that
 points back up is drawn with its arrow at the top. Keep diagrams small (a few
 boxes per layer): a terminal note clips what doesn't fit and reports it.
+Labels are cut at 120 characters, and at 60 on edges, messages, fields, and
+groups.
 
 Groups, lanes, and tables inside a diagram. \`<group label>\` frames the nodes
 it holds and may nest (a software map: system, container, component);

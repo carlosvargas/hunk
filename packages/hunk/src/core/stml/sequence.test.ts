@@ -57,3 +57,26 @@ describe("placeSequence", () => {
     expect(width - centers[1]!).toBeGreaterThanOrEqual(18);
   });
 });
+
+describe("readSequence edge cases", () => {
+  const sequenceOf = (markup: string) => parseStml(markup).nodes[0] as StmlElement;
+
+  test("a generated actor id never takes one written later", () => {
+    const spec = readSequence(
+      sequenceOf('<sequence><actor>Web</actor><actor id="actor-1">API</actor></sequence>'),
+    );
+    expect(spec.errors).toEqual([]);
+    expect(spec.actors.map((actor) => actor.id)).toEqual(["actor-2", "actor-1"]);
+  });
+
+  test("cuts a runaway message label", () => {
+    const spec = readSequence(
+      sequenceOf(
+        `<sequence><actor id="a">A</actor><msg from="a" to="a">${"m".repeat(9000)}</msg></sequence>`,
+      ),
+    );
+    const label = spec.messages[0]!.children[0] as { value: string };
+    expect(label.value.length).toBeLessThanOrEqual(60);
+    expect(spec.errors.join("\n")).toContain("cut short");
+  });
+});

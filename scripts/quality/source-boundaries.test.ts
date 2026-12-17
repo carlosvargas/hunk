@@ -560,6 +560,7 @@ describe("shared review primitives seam", () => {
         join(SRC_ROOT, "core", "stml", "diagram.ts"),
         join(SRC_ROOT, "core", "stml", "sequence.ts"),
         join(SRC_ROOT, "core", "stml", "callstack.ts"),
+        join(SRC_ROOT, "core", "stml", "label.ts"),
         // The import-free extension contract, for the structural key event chords match.
         EXTENSION_API_TYPES_PATH,
       ]),

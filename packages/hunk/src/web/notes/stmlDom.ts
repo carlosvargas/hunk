@@ -22,6 +22,7 @@ import {
 import {
   diagramGrouping,
   diagramPorts,
+  spreadBusRows,
   placeDiagram,
   readDiagram,
   type DiagramSize,
@@ -32,7 +33,12 @@ import {
   readCallstack,
   type CallstackFrameSpec,
 } from "../../core/stml/callstack";
-import { stmlColorTarget, stmlTagRole, type StmlTagRole } from "../../core/review/stml";
+import {
+  isInlineStmlRole,
+  stmlColorTarget,
+  stmlTagRole,
+  type StmlTagRole,
+} from "../../core/review/stml";
 import { revealReviewHiddenText } from "../../core/review/hiddenText";
 
 /** The CSS color one STML color value names on this page, or nothing for an unknown value. */
@@ -140,9 +146,13 @@ const NODE_PAD_Y = 8;
 const LINE_HEIGHT = 18;
 const FONT_SIZE = 13;
 const MAX_LABEL_WIDTH = 260;
+/** Vertical space between layers; arrows turn halfway across it. */
+const LAYER_GAP = 44;
+/** Extra space per row when unrelated arrows between two layers need rows of their own. */
+const BUS_ROW_GAP = 10;
 let diagramSerial = 0;
 
-interface LabelRun {
+interface WebLabelRun {
   text: string;
   bold?: boolean;
   italic?: boolean;
@@ -150,6 +160,7 @@ interface LabelRun {
   color?: string;
 }
 
+/** An SVG element with its attributes set; the only way this file builds SVG. */
 function svgElement<K extends keyof SVGElementTagNameMap>(
   tag: K,
   attrs: Record<string, string | number>,
@@ -159,9 +170,14 @@ function svgElement<K extends keyof SVGElementTagNameMap>(
   return element;
 }
 
+/** Whether runs show anything: a label of only spaces or breaks falls back to its id. */
+function visible(runs: WebLabelRun[]): boolean {
+  return runs.some((run) => run.text.trim() !== "");
+}
+
 /** Flatten a node's inline markup into styled runs; "\n" runs are line breaks. */
-function labelRuns(children: StmlNode[], inherited: Omit<LabelRun, "text"> = {}): LabelRun[] {
-  const runs: LabelRun[] = [];
+function labelRuns(children: StmlNode[], inherited: Omit<WebLabelRun, "text"> = {}): WebLabelRun[] {
+  const runs: WebLabelRun[] = [];
   for (const child of children) {
     if (child.type === "text") {
       const text = revealReviewHiddenText(decodeStmlEntities(child.value)).replace(/\s+/g, " ");
@@ -188,7 +204,8 @@ function labelRuns(children: StmlNode[], inherited: Omit<LabelRun, "text"> = {})
 
 let measureContext: CanvasRenderingContext2D | null | undefined;
 
-function measureRun(run: LabelRun, family: string) {
+/** A run's width in pixels in `family`, by canvas, or estimated where canvas is missing. */
+function measureRun(run: WebLabelRun, family: string) {
   if (measureContext === undefined) {
     measureContext = document.createElement("canvas").getContext("2d");
   }
@@ -198,16 +215,16 @@ function measureRun(run: LabelRun, family: string) {
 }
 
 /** Break runs into lines at "\n", then word-wrap each line to the label width. */
-function labelLines(runs: LabelRun[], family: string): LabelRun[][] {
-  const hard: LabelRun[][] = [[]];
+function labelLines(runs: WebLabelRun[], family: string): WebLabelRun[][] {
+  const hard: WebLabelRun[][] = [[]];
   for (const run of runs) {
     if (run.text === "\n") hard.push([]);
     else hard[hard.length - 1]!.push(run);
   }
-  const lines: LabelRun[][] = [];
+  const lines: WebLabelRun[][] = [];
   for (const line of hard) {
     const words = line.flatMap((run) => run.text.split(/(?<= )/).map((text) => ({ ...run, text })));
-    let current: LabelRun[] = [];
+    let current: WebLabelRun[] = [];
     let width = 0;
     for (const word of words) {
       const wordWidth = measureRun(word, family);
@@ -229,11 +246,15 @@ function labelLines(runs: LabelRun[], family: string): LabelRun[][] {
       if (last) last.text = last.text.trimEnd();
       return trimmed.filter((run) => run.text !== "");
     })
-    .filter((line, index, all) => line.length > 0 || (index > 0 && index < all.length - 1));
+    .filter((line, index, all) => {
+      // Breaks at either end draw nothing; a blank line between two lines of text stays.
+      const shown = (other: WebLabelRun[]) => other.length > 0;
+      return shown(line) || (all.slice(0, index).some(shown) && all.slice(index + 1).some(shown));
+    });
 }
 
 /** Append styled runs to an SVG <text> as <tspan>s. */
-function appendRuns(text: SVGTextElement, runs: LabelRun[]) {
+function appendRuns(text: SVGTextElement, runs: WebLabelRun[]) {
   for (const run of runs) {
     const span = svgElement("tspan", {});
     span.textContent = run.text;
@@ -245,13 +266,15 @@ function appendRuns(text: SVGTextElement, runs: LabelRun[]) {
   }
 }
 
-const runsWidth = (runs: LabelRun[], family: string) =>
+/** A line of runs' width in pixels. */
+const runsWidth = (runs: WebLabelRun[], family: string) =>
   runs.reduce((total, run) => total + measureRun(run, family), 0);
 
 /** One-line runs: line breaks become spaces. */
-const oneLine = (runs: LabelRun[]) =>
+const oneLine = (runs: WebLabelRun[]) =>
   runs.map((run) => ({ ...run, text: run.text === "\n" ? " " : run.text }));
 
+/** The page's UI font stack, which labels are measured and drawn in. */
 function uiFont() {
   return (
     getComputedStyle(document.documentElement).getPropertyValue("--ui-font").trim() ||
@@ -259,23 +282,53 @@ function uiFont() {
   );
 }
 
-/** An arrowhead marker with an id unique to this page, added to `svg`'s defs. */
-function arrowMarker(svg: SVGSVGElement) {
-  const markerId = `stml-diagram-arrow-${++diagramSerial}`;
+/**
+ * Arrowhead markers for one SVG, one per color, each with an id unique to this page. Returns a
+ * lookup from an arrow's CSS color (none for the default) to its `marker-*` reference.
+ */
+function arrowMarkers(svg: SVGSVGElement): (color: string | undefined) => string {
   const defs = svgElement("defs", {});
-  const marker = svgElement("marker", {
-    id: markerId,
-    viewBox: "0 0 10 10",
-    refX: 9,
-    refY: 5,
-    markerWidth: 7,
-    markerHeight: 7,
-    orient: "auto-start-reverse",
-  });
-  marker.append(svgElement("path", { d: "M0,0 L10,5 L0,10 z", class: "stml-diagram-arrowhead" }));
-  defs.append(marker);
   svg.append(defs);
-  return `url(#${markerId})`;
+  const made = new Map<string, string>();
+  return (color) => {
+    const known = made.get(color ?? "");
+    if (known) return known;
+    const markerId = `stml-diagram-arrow-${++diagramSerial}`;
+    const marker = svgElement("marker", {
+      id: markerId,
+      viewBox: "0 0 10 10",
+      refX: 9,
+      refY: 5,
+      markerWidth: 7,
+      markerHeight: 7,
+      orient: "auto-start-reverse",
+    });
+    const head = svgElement("path", { d: "M0,0 L10,5 L0,10 z", class: "stml-diagram-arrowhead" });
+    if (color) head.style.fill = color;
+    marker.append(head);
+    defs.append(marker);
+    const reference = `url(#${markerId})`;
+    made.set(color ?? "", reference);
+    return reference;
+  };
+}
+
+/** Plain text of inline markup, entities decoded, for an accessible name. */
+function plainLabel(children: StmlNode[]): string {
+  return children
+    .map((child) =>
+      child.type === "text" ? decodeStmlEntities(child.value) : ` ${plainLabel(child.children)} `,
+    )
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Name an SVG figure for screen readers: its kind, then its parts' labels, kept short. */
+function nameFigure(svg: SVGSVGElement, kind: string, parts: string[]) {
+  const named = parts.filter(Boolean);
+  const list = named.slice(0, 12).join(", ") + (named.length > 12 ? ", …" : "");
+  svg.setAttribute("aria-label", revealReviewHiddenText(list ? `${kind}: ${list}` : kind));
 }
 
 /** Color a box by its tone: the tone's stroke over a faint wash of it. */
@@ -334,38 +387,41 @@ function simplify(points: [number, number][]) {
   return out;
 }
 
-interface Rect {
+interface WebRect {
   x: number;
   y: number;
   width: number;
   height: number;
 }
 
-const overlaps = (a: Rect, b: Rect) =>
+/** Whether two rectangles share any area. */
+const overlaps = (a: WebRect, b: WebRect) =>
   a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
 const FIELD_RULE_GAP = 8;
 const GROUP_LABEL_SIZE = 12;
 
+/** Draw a <diagram> as an SVG figure, placed by the shared layered layout. */
 function renderDiagram(node: StmlElement): Node {
   const spec = readDiagram(node);
+  // Nothing to draw draws nothing, as in the terminal.
+  if (spec.nodes.length === 0) return document.createDocumentFragment();
   const figure = document.createElement("figure");
   figure.className = "stml-diagram";
-  if (spec.nodes.length === 0) return figure;
 
   const family = uiFont();
-  const lines = new Map<string, LabelRun[][]>();
-  const fieldLines = new Map<string, LabelRun[][]>();
+  const lines = new Map<string, WebLabelRun[][]>();
+  const fieldLines = new Map<string, WebLabelRun[][]>();
   const sizes = new Map<string, DiagramSize>();
   for (const box of spec.nodes) {
     const runs = labelRuns(box.children, box.fields ? { bold: true } : {});
-    const wrapped = labelLines(runs.length > 0 ? runs : [{ text: box.id }], family);
+    const wrapped = labelLines(visible(runs) ? runs : [{ text: box.id }], family);
     lines.set(box.id, wrapped);
-    let rows: LabelRun[][] = [];
+    let rows: WebLabelRun[][] = [];
     if (box.fields) {
       const keyed = box.fields.some((field) => field.key);
       rows = box.fields.map((field) => {
-        const marker: LabelRun[] = !keyed
+        const marker: WebLabelRun[] = !keyed
           ? []
           : field.key === "pk"
             ? [{ text: "◆ ", color: "var(--hunk-accent)" }]
@@ -373,7 +429,7 @@ function renderDiagram(node: StmlElement): Node {
               ? [{ text: "◇ ", dim: true }]
               : [{ text: "◇ ", color: "transparent" }];
         const text = oneLine(labelRuns(field.children));
-        return [...marker, ...(text.length > 0 ? text : [{ text: field.id }])];
+        return [...marker, ...(visible(text) ? text : [{ text: field.id }])];
       });
       fieldLines.set(box.id, rows);
     }
@@ -394,7 +450,8 @@ function renderDiagram(node: StmlElement): Node {
   const grouping = diagramGrouping(spec, (cluster) =>
     cluster.label
       ? Math.ceil(
-          measureRun({ text: cluster.label, bold: true }, family) * (GROUP_LABEL_SIZE / FONT_SIZE),
+          measureRun({ text: revealReviewHiddenText(cluster.label), bold: true }, family) *
+            (GROUP_LABEL_SIZE / FONT_SIZE),
         ) + 36
       : 28,
   );
@@ -404,7 +461,7 @@ function renderDiagram(node: StmlElement): Node {
     sizes,
     {
       nodeGap: 28,
-      layerGap: 44,
+      layerGap: LAYER_GAP,
       waypointWidth: 12,
       clusterPadX: 14,
       clusterPadTop: 30,
@@ -414,19 +471,10 @@ function renderDiagram(node: StmlElement): Node {
     grouping,
   );
   const ports = diagramPorts(placed, 14);
+  const busRows = spreadBusRows(placed, ports, BUS_ROW_GAP, 6);
   const margin = 4;
-  // Labels sit right of the arrow they name; widen the canvas only as far as they reach.
-  const labelRight = Math.max(
-    0,
-    ...placed.chains.map((chain, index) => {
-      const label = spec.edges[index]!.label;
-      if (!label) return 0;
-      const port = ports.get(`${index}:${chain.reversed ? chain.ids.length - 1 : 1}`)!;
-      const x = chain.reversed ? port.entry : port.exit;
-      return x + 6 + measureRun({ text: label, italic: true }, family) + 4;
-    }),
-  );
-  const width = Math.max(placed.width, Math.ceil(labelRight)) + margin * 2;
+  // Edge labels widen the canvas as they are placed, only as far as they reach.
+  let width = placed.width + margin * 2;
   const height = placed.height + margin * 2;
   const svg = svgElement("svg", {
     class: "stml-diagram-svg",
@@ -435,11 +483,17 @@ function renderDiagram(node: StmlElement): Node {
     height,
     role: "img",
   });
-  const arrow = arrowMarker(svg);
+  nameFigure(
+    svg,
+    "Diagram",
+    spec.nodes.map((box) => plainLabel(box.children) || box.id),
+  );
+  const arrowFor = arrowMarkers(svg);
 
   // Group and lane frames sit behind everything, outermost first.
   const frameLayer = svgElement("g", { class: "stml-diagram-groups" });
   const groupLabels = svgElement("g", { class: "stml-diagram-group-labels" });
+  const titles: WebRect[] = [];
   for (const frame of placed.clusters) {
     const cluster = spec.clusters[frame.index]!;
     const rect = svgElement("rect", {
@@ -465,12 +519,22 @@ function renderDiagram(node: StmlElement): Node {
       text.textContent = revealReviewHiddenText(cluster.label);
       if (tone) text.style.fill = tone;
       groupLabels.append(text);
+      const titleWidth =
+        measureRun({ text: text.textContent, bold: true }, family) * (GROUP_LABEL_SIZE / FONT_SIZE);
+      titles.push({ x: frame.x + 10, y: frame.y + 6, width: titleWidth + 4, height: 17 });
     }
   }
 
   const edgeLayer = svgElement("g", { class: "stml-diagram-edges" });
   const labelLayer = svgElement("g", { class: "stml-diagram-labels" });
-  const taken: Rect[] = [...placed.nodes.values()].filter((box) => !box.dummy);
+  // Boxes and group titles: an edge label never covers either.
+  const taken: WebRect[] = [...placed.nodes.values()].filter((box) => !box.dummy);
+  taken.push(...titles);
+  const boxCount = taken.length;
+  // Every arrow's segments, as thin rects a label should stay off; labels go on after all of
+  // them are drawn, so an early label can't land on a later arrow.
+  const lineRects: WebRect[] = [];
+  const placeLabels: (() => void)[] = [];
   placed.chains.forEach((chain, index) => {
     const edge = spec.edges[index]!;
     const points: [number, number][] = [];
@@ -479,52 +543,103 @@ function renderDiagram(node: StmlElement): Node {
       const lower = placed.nodes.get(chain.ids[hop]!)!;
       const port = ports.get(`${index}:${hop}`)!;
       const band = placed.layers[upper.layer]!;
-      const bus = band.bus + 44 / 2;
+      const bus = band.bus + LAYER_GAP / 2 + busRows.get(`${index}:${hop}`)! * BUS_ROW_GAP;
       const start = upper.dummy ? upper.y : upper.y + upper.height;
       points.push([port.exit, start], [port.exit, bus], [port.entry, bus], [port.entry, lower.y]);
       if (lower.dummy) points.push([port.entry, lower.y + lower.height]);
     }
+    const tone = stmlCssColor(edge.tone);
     const path = svgElement("path", {
       d: roundedPath(simplify(points), 8),
       class: "stml-diagram-edge",
-      [chain.reversed ? "marker-start" : "marker-end"]: arrow,
+      [chain.reversed ? "marker-start" : "marker-end"]: arrowFor(tone),
     });
     if (edge.dashed) path.setAttribute("stroke-dasharray", "5 4");
-    const tone = stmlCssColor(edge.tone);
     if (tone) path.style.stroke = tone;
     edgeLayer.append(path);
-
-    if (edge.label) {
-      // Beside the line where it leaves its box: right, then left, then a row further along,
-      // skipping spots that would cover another label or a box.
-      const [x, y] = chain.reversed ? points[points.length - 1]! : points[0]!;
-      const labelWidth = measureRun({ text: edge.label, italic: true }, family) * (12 / FONT_SIZE);
-      const step = chain.reversed ? -16 : 16;
-      const firstBaseline = chain.reversed ? y - 10 : y + 14;
-      const candidates: [number, number][] = [];
-      for (let row = 0; row < 3; row++) {
-        candidates.push(
-          [x + 6, firstBaseline + row * step],
-          [x - 6 - labelWidth, firstBaseline + row * step],
-        );
-      }
-      const rectAt = ([left, baseline]: [number, number]): Rect => ({
-        x: left - 2,
-        y: baseline - 11,
-        width: labelWidth + 4,
-        height: 15,
+    const corners = simplify(points);
+    for (let at = 1; at < corners.length; at++) {
+      const [ax, ay] = corners[at - 1]!;
+      const [bx, by] = corners[at]!;
+      lineRects.push({
+        x: Math.min(ax, bx) - 1,
+        y: Math.min(ay, by) - 1,
+        width: Math.abs(ax - bx) + 2,
+        height: Math.abs(ay - by) + 2,
       });
-      const spot =
-        candidates.find((candidate) => {
-          const rect = rectAt(candidate);
-          return rect.x >= -margin && !taken.some((other) => overlaps(rect, other));
-        }) ?? candidates[0]!;
-      taken.push(rectAt(spot));
-      const text = svgElement("text", { x: spot[0], y: spot[1], class: "stml-diagram-edge-label" });
-      text.textContent = revealReviewHiddenText(edge.label);
-      labelLayer.append(text);
     }
+
+    const label = edge.label;
+    if (label)
+      placeLabels.push(() => {
+        // Beside the line where it leaves its box: right, then left, then a row further along;
+        // then the same beside its arrowhead, skipping spots that would cover another label, a
+        // box, or an arrow.
+        const [x, y] = chain.reversed ? points[points.length - 1]! : points[0]!;
+        const [headX, headY] = chain.reversed ? points[0]! : points[points.length - 1]!;
+        const labelText = revealReviewHiddenText(label);
+        const labelWidth = measureRun({ text: labelText, italic: true }, family) * (12 / FONT_SIZE);
+        const step = chain.reversed ? -16 : 16;
+        const firstBaseline = chain.reversed ? y - 10 : y + 14;
+        const candidates: [number, number][] = [];
+        for (let row = 0; row < 4; row++) {
+          candidates.push(
+            [x + 6, firstBaseline + row * step],
+            [x - 6 - labelWidth, firstBaseline + row * step],
+          );
+        }
+        const headBaseline = chain.reversed ? headY + 14 : headY - 10;
+        for (let row = 0; row < 2; row++) {
+          candidates.push(
+            [headX + 6, headBaseline - row * step],
+            [headX - 6 - labelWidth, headBaseline - row * step],
+          );
+        }
+        const rectAt = ([left, baseline]: [number, number]): WebRect => ({
+          x: left - 2,
+          y: baseline - 11,
+          width: labelWidth + 4,
+          height: 15,
+        });
+        const onCanvas = (rect: WebRect) => rect.x >= -margin;
+        const boxes = taken.slice(0, boxCount);
+        /** The first spot on the label's first row, right of the arrow, past every box. */
+        const pastBoxes = (): [number, number] => {
+          const spot: [number, number] = [x + 6, firstBaseline];
+          for (let blocker = boxes.find((box) => overlaps(rectAt(spot), box)); blocker; ) {
+            spot[0] = blocker.x + blocker.width + 6;
+            blocker = boxes.find((box) => overlaps(rectAt(spot), box));
+          }
+          return spot;
+        };
+        // Clear of every box, label, and arrow; else clear of the boxes and labels, crossing an
+        // arrow; else clear of the boxes, overlapping only a label; else past the boxes on its
+        // row, widening the canvas. Never over a box.
+        const clear = (candidate: [number, number], blockers: WebRect[]) => {
+          const rect = rectAt(candidate);
+          return onCanvas(rect) && !blockers.some((other) => overlaps(rect, other));
+        };
+        const spot =
+          candidates.find((candidate) => clear(candidate, [...taken, ...lineRects])) ??
+          candidates.find((candidate) => clear(candidate, taken)) ??
+          candidates.find((candidate) => {
+            const rect = rectAt(candidate);
+            return onCanvas(rect) && !boxes.some((other) => overlaps(rect, other));
+          }) ??
+          pastBoxes();
+        const rect = rectAt(spot);
+        taken.push(rect);
+        width = Math.max(width, Math.ceil(rect.x + rect.width) + margin * 2);
+        const text = svgElement("text", {
+          x: spot[0],
+          y: spot[1],
+          class: "stml-diagram-edge-label",
+        });
+        text.textContent = labelText;
+        labelLayer.append(text);
+      });
   });
+  for (const place of placeLabels) place();
 
   const nodeLayer = svgElement("g", { class: "stml-diagram-nodes" });
   const toneOf = new Map(spec.nodes.map((box) => [box.id, box.tone]));
@@ -574,6 +689,9 @@ function renderDiagram(node: StmlElement): Node {
     nodeLayer.append(group);
   }
 
+  // A label pushed past the boxes may have widened the canvas.
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("viewBox", `${-margin} ${-margin} ${width} ${height}`);
   svg.append(frameLayer, edgeLayer, nodeLayer, groupLabels, labelLayer);
   figure.append(svg);
   return figure;
@@ -584,16 +702,17 @@ function renderDiagram(node: StmlElement): Node {
 const MESSAGE_ROW = 40;
 const LOOP_WIDTH = 26;
 
+/** Draw a <sequence> as an SVG figure: actor boxes, lifelines, and messages in order. */
 function renderSequence(node: StmlElement): Node {
   const spec = readSequence(node);
+  if (spec.actors.length === 0) return document.createDocumentFragment();
   const figure = document.createElement("figure");
   figure.className = "stml-diagram stml-sequence";
-  if (spec.actors.length === 0) return figure;
 
   const family = uiFont();
   const actorLines = spec.actors.map((actor) => {
     const runs = labelRuns(actor.children, { bold: true });
-    return labelLines(runs.length > 0 ? runs : [{ text: actor.id, bold: true }], family);
+    return labelLines(visible(runs) ? runs : [{ text: actor.id, bold: true }], family);
   });
   const actorWidths = actorLines.map(
     (lines) =>
@@ -623,7 +742,12 @@ function renderSequence(node: StmlElement): Node {
     height,
     role: "img",
   });
-  const arrow = arrowMarker(svg);
+  nameFigure(
+    svg,
+    "Sequence",
+    spec.actors.map((actor) => plainLabel(actor.children) || actor.id),
+  );
+  const arrowFor = arrowMarkers(svg);
 
   const lifelines = svgElement("g", { class: "stml-sequence-lifelines" });
   const actors = svgElement("g", { class: "stml-diagram-nodes" });
@@ -689,9 +813,13 @@ function renderSequence(node: StmlElement): Node {
       labelX = (from + to) / 2;
       anchor = "middle";
     }
-    const path = svgElement("path", { d, class: "stml-diagram-edge", "marker-end": arrow });
-    if (message.dashed) path.setAttribute("stroke-dasharray", "5 4");
     const tone = stmlCssColor(message.tone);
+    const path = svgElement("path", {
+      d,
+      class: "stml-diagram-edge",
+      "marker-end": arrowFor(tone),
+    });
+    if (message.dashed) path.setAttribute("stroke-dasharray", "5 4");
     if (tone) path.style.stroke = tone;
     messages.append(path);
     const text = svgElement("text", {
@@ -711,8 +839,33 @@ function renderSequence(node: StmlElement): Node {
 
 // --- call stacks -------------------------------------------------------------------------
 
+/** Inline markup with its text's entities decoded, as the terminal shows it. */
+function decodedNodes(nodes: StmlNode[]): StmlNode[] {
+  return nodes.map((node) =>
+    node.type === "text"
+      ? { ...node, value: revealReviewHiddenText(decodeStmlEntities(node.value)) }
+      : { ...node, children: decodedNodes(node.children) },
+  );
+}
+
+/**
+ * A label's markup as a run of text: inline runs keep their look, and anything else (a figure, a
+ * list, a card) gives up its shape and keeps only its text, as the terminal draws it.
+ */
+function inlineOnly(nodes: StmlNode[]): StmlNode[] {
+  return nodes.flatMap((node) => {
+    if (node.type === "text") return [node];
+    const role = stmlTagRole(node.tag);
+    return isInlineStmlRole(role)
+      ? [{ ...node, children: inlineOnly(node.children) }]
+      : inlineOnly(node.children);
+  });
+}
+
+/** Draw a <callstack> as nested lists, outermost caller first, changes marked. */
 function renderCallstack(node: StmlElement): Node {
   const spec = readCallstack(node);
+  if (spec.frames.length === 0) return document.createDocumentFragment();
   const root = document.createElement("div");
   root.className = "stml-callstack";
   const build = (frames: CallstackFrameSpec[]) => {
@@ -737,7 +890,7 @@ function renderCallstack(node: StmlElement): Node {
       label.className = "stml-callstack-label";
       const tone = stmlCssColor(frame.tone);
       if (tone) label.style.color = tone;
-      for (const child of frame.children) label.append(renderNode(child));
+      for (const child of decodedNodes(inlineOnly(frame.children))) label.append(renderNode(child));
       row.append(label);
       if (frame.at) {
         const at = document.createElement("span");
@@ -778,6 +931,11 @@ function renderElement(node: StmlElement): Node {
     case "row": {
       const gap = cells(node.attrs.gap);
       if (gap !== undefined) element.style.gap = `${gap}ch`;
+      break;
+    }
+    case "diagram-node": {
+      const tone = stmlCssColor(node.attrs.tone ?? node.attrs.color);
+      if (tone) element.style.borderColor = tone;
       break;
     }
     case "spacer":
